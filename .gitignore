@@ -1,0 +1,6 @@
+/target
+/deps
+__pycache__/
+# Identities and wallet homes hold private keys.
+/homes
+identity.json

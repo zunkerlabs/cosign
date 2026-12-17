@@ -1,0 +1,39 @@
+[package]
+name = "zunker-cosign"
+version = "0.1.0"
+description = "Authenticated, encrypted cosigner channel for ZIP 48 Revision 1 post-quantum threshold wallets, over Zunker Post (testnet/regtest only)"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/zunkerlabs/cosign"
+rust-version = "1.92"
+publish = false
+
+[dependencies]
+# Transport. Pinned by commit: the Post crates are unreleased.
+zunker-client = { git = "https://github.com/zunkerlabs/post", rev = "d5907964732e6ca90a6e2d938ddcb41b3be2410f" }
+zunker-core = { git = "https://github.com/zunkerlabs/post", rev = "d5907964732e6ca90a6e2d938ddcb41b3be2410f" }
+orchard = { version = "0.16", default-features = false, features = ["std"] }
+
+# Identity signatures: the composite ML-DSA-65 + Ed25519 of RFC 10073.
+# See SPEC.md section 3 for why these crates.
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "getrandom", "rand_core", "zeroize"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
+sha2 = "0.11"
+blake2b_simd = "1"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+zeroize = { version = "1", features = ["serde"] }
+
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+hex = "0.4.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# An in-process Mailbox Server for the integration tests.
+zunker-server = { git = "https://github.com/zunkerlabs/post", rev = "d5907964732e6ca90a6e2d938ddcb41b3be2410f" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net"] }
