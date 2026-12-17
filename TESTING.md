@@ -12,7 +12,7 @@ macOS 26 (arm64, 8 cores, 8 GB), Rust 1.100.1, the components of
 | Protocol tests (`tests/flow.rs`) | 16 of 16 pass |
 | Regtest end to end (`tests/e2e_regtest.py`) | 12 of 12 checks pass, in 5 min 28 s with debug builds |
 | Public Testnet: setup | **Done**: 2-of-3, over Tor and the public Post server, in 6 min 17 s |
-| Public Testnet: fund and spend | **Not done**: needs test coins, see below |
+| Public Testnet: fund and spend | **Done**: 2 of 3 signed, mined at height 4,755,319 |
 | Clippy with `-D warnings`, rustfmt, rustdoc | Clean |
 | Human review of the cryptography | **Not done** |
 
@@ -94,24 +94,26 @@ client. All have the policy ID
 tutest1tdsd2899p0gqluc3pk7j5vn0eay8ark9pdquccda5klnuvgf5k9ygx0fa6x038sv9l7nfafj0yau2e9fycr28jwe
 ```
 
-**What is missing: test coins.** The faucet we could reach (fauzec.com) has a captcha, so a
-person has to ask it. Then:
+The wallet was then funded and spent, every message again over Tor and the public Post
+server:
 
-1. If the faucet pays to `tutest1` addresses, send to the address above. Otherwise send to
-   Alice's devtool wallet:
+| Step | Who | Result |
+|---|---|---|
+| Pay 0.1 TAZ to the address | Alice's devtool wallet | `6465f157346acaecec5d7ced20b887613b60ae6e74466fe7f64ae946d4b74076`, height 4,755,312 |
+| `propose` | Bob | Proposal `5ebee6e6...`: 0.0998 TAZ to a transparent address, fee 20,000 zatoshis |
+| `sign` | Alice | Signed copy to all |
+| `finalize` | Carol | Refused: 1 of 2 signatures |
+| `sign` | Carol | Signed copy to all |
+| `finalize` | Bob | `0f05ac8eaa85b9eec73a5ae6cccf7317d1c992444a713f0a01e3479f8e4ed42a`, height 4,755,319 |
 
-   ```
-   utest1guucfks5suv0hr7t3mk97hmdqt6yljzg7pary78zawutwr5jg7pxwg4ehswd6jrrkfaz4rqyy3xmm087d55pk2rxr582p7mkct62kx7lr6xmdzm2wl4mcggusr4yxg6lpp3e7g6ap2enz3twajyuma8ywkdv4gu606vdg84qlurqhafpmkkq40hzya7hm2sd6a608w3k7ht429lxwlc
-   ```
+The transaction is version 7 and 15,895 bytes. `testnet.zec.rocks` and the explorer
+testnet.cipherscan.app both show it as mined. From `propose` to `finalize` it took about two
+and a half minutes. `sign` ran with `--yes`, because a script drove it. The attacks were not
+repeated on Testnet.
 
-   and, once that is confirmed, pass it on (more than 40,000 zatoshis, which is the fee of a
-   spend with two coins):
-
-   ```sh
-   D="deps/bin/zcash-devtool wallet -w homes/testnet/Alice.wallet"
-   $D sync -s testnet.zec.rocks:443
-   $D send -i homes/testnet/Alice.identity --address <tutest1...> --value 1000000 -s testnet.zec.rocks:443
-   ```
-
-2. Run the four commands that `scripts/testnet.sh` prints: `propose`, `sign` twice,
-   `finalize`.
+**Getting test coins.** Use https://faucet.testnet.valargroup.dev (0.125 TAZ a day, pays
+Unified Addresses). On 2026-12-17 fauzec.com was on another chain since the NU8 split: it
+reported its payment as confirmed at height 4,747,295, but that transaction is not on the
+chain that `testnet.zec.rocks` and the explorer follow. Send the coins to a devtool wallet, then
+to the `tutest1` address with `wallet send`, and run the commands that `scripts/testnet.sh`
+prints.
