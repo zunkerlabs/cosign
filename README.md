@@ -3,27 +3,36 @@
 The channel between the cosigners of a post-quantum threshold wallet on Zcash.
 
 [ZIP 48 Revision 1](https://github.com/zcash/zips/pull/1542) defines k-of-n wallets of
-Bonsai keys, and [zcash-devtool PR #283](https://github.com/zcash/zcash-devtool/pull/283)
-implements them: setup, addresses, propose, sign, finalize. Between those steps the
-cosigners have to exchange key batches, a policy, PCZTs and signed copies. devtool writes
-these as files and leaves the exchange to its users, while ZIP 48 requires a channel that
-authenticates the sender. Cosign is that channel. It runs devtool, signs what it produces,
-and carries it end-to-end encrypted over [Zunker Post](https://github.com/zunkerlabs/post)
-mailboxes, through Tor. devtool's own connection to lightwalletd also goes through Tor,
-unless you choose `--no-tor`.
+Bonsai keys, and [zcash-devtool](https://github.com/zcash/zcash-devtool) implements them
+since [PR #283](https://github.com/zcash/zcash-devtool/pull/283) was merged to its main:
+setup, addresses, propose, sign, finalize. Between those steps the cosigners have to
+exchange key batches, a policy, PCZTs and signed copies. devtool writes these as files and
+leaves the exchange to its users, while ZIP 48 requires a channel that authenticates the
+sender. Cosign is that channel. It runs devtool, signs what it produces, encrypts it to
+each recipient with hybrid post-quantum encryption, and carries it over
+[Zunker Post](https://github.com/zunkerlabs/post) mailboxes, through Tor. devtool's own
+connection to lightwalletd also goes through Tor, unless you choose `--no-tor`.
 
 ## Security status
 
 - **Signatures are post-quantum (hybrid).** Every message carries an ML-DSA-65 and an
   Ed25519 signature (RFC 10073 composite); a forger must break both.
-- **Transport encryption is classical, with no forward secrecy.** Messages are encrypted
-  by Post, whose key agreement is X25519. Someone who records the traffic today and has a
-  quantum computer later can read it: the policy, addresses and amounts, not your keys.
-  Whoever obtains a mailbox key later can read every message still held for it.
-- **Hybrid ML-KEM encryption is planned**, in Post, not in this milestone.
-- **Unreviewed.** No human cryptographer has reviewed the protocol or the code. It must be
-  reviewed before anything here is merged, published or relied on. See
-  [REVIEW.md](REVIEW.md) for the internal adversarial review and what it fixed.
+- **Encryption is post-quantum (hybrid), since wire version 3.** Every message is
+  encrypted to its recipient alone with X-Wing, which combines X25519 and ML-KEM-768;
+  a reader must break both. Someone who records the traffic today and has a quantum
+  computer later cannot read the policy, the addresses or the amounts. Each recipient's
+  encryption key is on its card, signed by its identity.
+- **What stays classical.** Post still wraps each message in its own X25519 encryption,
+  which is all that hides a few header fields: which wallet, policy, sender and recipient
+  a message belongs to, and its number. A quantum adversary who recorded the traffic could
+  learn those, not the content.
+- **No forward secrecy yet.** The encryption key on a card is long-term. Whoever later
+  copies an identity file can read every recorded message to it. Rotating weekly keys are
+  the next step ([DESIGN-NOTES.md](DESIGN-NOTES.md), "Forward secrecy").
+- **Unreviewed.** No human cryptographer has reviewed the protocol or the code, and the
+  encryption of version 3 is new. It must be reviewed before anything here is merged,
+  published or relied on. See [REVIEW.md](REVIEW.md) for the internal adversarial review
+  and what it fixed.
 - **Testnet and regtest only.** There is no Mainnet option.
 
 ## What you do, and what it does
@@ -62,8 +71,9 @@ channel.
   server, unless you set the wallet up with `--no-tor`; then that server sees your IP
   address and which transactions you fetch and send. A setup without Tor fails rather
   than falling back. A server on localhost (regtest) is reached directly.
-- **A quantum computer that forges signatures.** Every message needs a valid Ed25519
-  *and* a valid ML-DSA-65 signature.
+- **A quantum computer that forges signatures, or reads recorded traffic.** Every message
+  needs a valid Ed25519 *and* a valid ML-DSA-65 signature, and is encrypted with both
+  X25519 and ML-KEM-768.
 
 **What it does not protect you from**
 
@@ -71,14 +81,13 @@ channel.
   whoever sent the card can be anyone. Everything else rests on this step.
 - **k cosigners that work together.** They can spend; that is what k-of-n means.
 - **A compromised computer.** The identity file is stored unencrypted, readable only by
-  you. Whoever copies it can speak as you and read your mailbox, but cannot spend: your
-  wallet seed stays in devtool.
+  you. Whoever copies it can speak as you, read your mailbox, and decrypt every message to
+  you that they recorded, but cannot spend: your wallet seed stays in devtool.
 - **Signing without reading.** `sign` shows every payment. Cosign cannot know whether it
   is the one you meant, and `--yes` skips the question.
-- **Recording now, decrypting later.** Post's encryption is not post-quantum yet. Someone
-  who stores the traffic today and has a quantum computer later could read the policy and
-  the PCZTs: your addresses and amounts, not your keys. See
-  [DESIGN-NOTES.md](DESIGN-NOTES.md).
+- **Recording now, learning who talked later.** The content is safe against a later
+  quantum computer, but the header fields that only Post's classical encryption hides are
+  not: which wallet, policy, sender and recipient each message belongs to.
 - **Being blocked.** During the setup any cosigner can stop it, by staying silent or
   contradicting itself (which names it). A server can withhold messages, and anyone who knows your mailbox
   address can use up its hourly quota. `status` lists messages that are missing;
@@ -140,10 +149,10 @@ zunker-cosign finalize --wallet Treasury                     # anyone
 
 | | |
 |---|---|
-| [SPEC.md](SPEC.md) | The wire protocol, version 2 |
+| [SPEC.md](SPEC.md) | The wire protocol, version 3 |
 | [REVIEW.md](REVIEW.md) | The adversarial review of milestone 1, and what was fixed |
 | [TESTING.md](TESTING.md) | How to run the tests, and the results |
-| [DESIGN-NOTES.md](DESIGN-NOTES.md) | What should move to devtool, librustzcash or ZIP 48 |
+| [DESIGN-NOTES.md](DESIGN-NOTES.md) | Design choices, next steps, and what should move to devtool, librustzcash or ZIP 48 |
 | [scripts/pins.sh](scripts/pins.sh) | Every external component, by commit |
 
 ## License

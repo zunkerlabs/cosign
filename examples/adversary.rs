@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use zunker_cosign::channel::{Channel, PostArgs, PostChannel};
 use zunker_cosign::driver::Wallet;
+use zunker_cosign::encryption::encrypt;
 use zunker_cosign::frame::{seal, Envelope, Frame};
 use zunker_cosign::identity::{Card, Fingerprint};
 use zunker_cosign::message::{encode_signed_copy, Kind};
@@ -35,9 +36,11 @@ enum Mode {
     /// As coordinator: give each cosigner another batch of one's own, and the
     /// policy that fits it. `init` must not have reached the server before.
     SplitPolicy { second_batch: PathBuf },
-    /// Send the first KIND message to TO with one byte of its content changed.
+    /// Send the first KIND message to TO with one byte changed: once in the
+    /// ciphertext, as on the way, and once in the content, encrypted anew, as
+    /// by someone who can encrypt to TO but cannot sign as the sender.
     Tamper { to: String, kind: String },
-    /// Send the first KIND message to TO again, as it was.
+    /// Send the first KIND message to TO again, as it was, encrypted anew.
     Replay { to: String, kind: String },
     /// As a stranger who knows a cosigner's session file: send TO a signed copy
     /// of the first proposal, once under one's own name and once under AS.
@@ -100,6 +103,11 @@ fn sent(s: &Session, to: &Card, kind: &str) -> Result<Vec<u8>> {
         .find(|f| Frame::parse(f).is_some_and(|f| format!("{:?}", f.header.kind) == kind))
         .cloned()
         .with_context(|| format!("no {kind} was sent to {}", to.name()))
+}
+
+/// Encrypts a frame to `to`, and deposits it.
+async fn deposit(post: &mut PostChannel, to: &Card, frame: &[u8]) -> Result<()> {
+    post.send(to.mailbox(), &encrypt(to, frame)?).await
 }
 
 #[tokio::main]
@@ -166,15 +174,19 @@ async fn main() -> Result<()> {
         Mode::Tamper { to, kind } => {
             let to = find(&w.session, &to)?;
             let mut frame = sent(&w.session, &to, &kind)?;
+            let mut sealed = encrypt(&to, &frame)?;
+            let last = sealed.len() - 100;
+            sealed[last] ^= 1;
+            post.send(to.mailbox(), &sealed).await?;
             let chunk = Frame::parse(&frame).context("own frame")?.chunk.to_vec();
             let at = frame.windows(chunk.len()).position(|p| p == chunk);
             frame[at.context("chunk")? + chunk.len() - 1] ^= 1;
-            post.send(to.mailbox(), &frame).await?;
+            deposit(&mut post, &to, &frame).await?;
         }
         Mode::Replay { to, kind } => {
             let to = find(&w.session, &to)?;
             let frame = sent(&w.session, &to, &kind)?;
-            post.send(to.mailbox(), &frame).await?;
+            deposit(&mut post, &to, &frame).await?;
         }
         Mode::Outsider { to, r#as, .. } => {
             let to = find(&w.session, &to)?;
@@ -191,11 +203,11 @@ async fn main() -> Result<()> {
                 created: 0,
             };
             let mut frame = seal(&identity, &envelope, &body)?.remove(0);
-            post.send(to.mailbox(), &frame).await?;
+            deposit(&mut post, &to, &frame).await?;
             let own = identity.card().fingerprint().0;
             let at = frame.windows(32).position(|p| p == own).context("sender")?;
             frame[at..at + 32].copy_from_slice(&victim.0);
-            post.send(to.mailbox(), &frame).await?;
+            deposit(&mut post, &to, &frame).await?;
         }
     }
     Ok(())

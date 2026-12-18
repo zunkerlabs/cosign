@@ -6,9 +6,9 @@ use crate::session::{PolicyId, SessionId};
 use crate::wire::{hash, id32, Reader};
 
 /// The signature context of a policy acknowledgement.
-const ACK_CONTEXT: &[u8] = b"zunker-cosign/v2/policy-ack";
+const ACK_CONTEXT: &[u8] = b"zunker-cosign/v3/policy-ack";
 /// The signature context of a Ready statement.
-const READY_CONTEXT: &[u8] = b"zunker-cosign/v2/ready";
+const READY_CONTEXT: &[u8] = b"zunker-cosign/v3/ready";
 /// The most pieces of evidence in one [`Refuse`].
 pub const MAX_EVIDENCE: usize = 8;
 /// The longest text of a [`Status`].
@@ -282,7 +282,7 @@ impl Ready {
                 listed.extend_from_slice(&b.0);
             }
         }
-        hash(b"ZCosignAckList_2", &[&session.0, &policy.0, &listed])
+        hash(b"ZCosignAckList_3", &[&session.0, &policy.0, &listed])
     }
 
     /// Signs a Ready statement over `acks`, which must all be for `policy`.
