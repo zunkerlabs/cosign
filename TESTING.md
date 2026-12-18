@@ -11,8 +11,9 @@ macOS 26 (arm64, 8 cores, 8 GB), Rust 1.100.1, the components of
 | Unit tests | 7 of 7 pass, among them the RFC 10073 vectors and the NIST ACVP ML-DSA-65 vectors |
 | Protocol tests (`tests/flow.rs`) | 25 of 25 pass |
 | Regtest end to end (`tests/e2e_regtest.py`) | 12 of 12 checks pass, in 5 min 46 s with debug builds (wire version 2) |
-| Public Testnet: setup | **Done**: 2-of-3, over Tor and the public Post server, in 6 min 17 s |
-| Public Testnet: fund and spend | **Done**: 2 of 3 signed, mined at height 4,755,319 |
+| Public Testnet: setup, wire version 2 | **Done**: fresh 2-of-3 with the Ready round, over Tor and the public Post server, in 7 min 9 s |
+| Public Testnet: fund and spend, wire version 2 | **Done**: 2 of 3 signed, mined at height 4,758,407 |
+| M1 Tor path | **Verified on testnet**: devtool reached lightwalletd over Tor in every step, with no `--no-tor` |
 | Clippy with `-D warnings`, rustfmt, rustdoc | Clean |
 | Human review of the cryptography | **Not done** |
 
@@ -81,39 +82,45 @@ have blocked a 2-of-3. It now ends a setup only. Covered by
 
 ## Public Testnet
 
-`testnet.zec.rocks:443` is reachable and on NU8 (branch `42e13092`, height 4,754,891 at the
-time of the run). Its lightwalletd answers for post-quantum addresses: for the new, empty
-address `propose` got "no unspent coin". `zcash-testnet.chainsafe.dev:443` answered HTTP 464
-to gRPC.
+`testnet.zec.rocks:443` is on NU8. `zcash-testnet.chainsafe.dev:443` answered HTTP 464 to
+gRPC.
 
 ```sh
-scripts/testnet.sh homes/testnet <post>/deploy/testnet-servers.json
+scripts/testnet.sh homes/testnet-v2 <post>/deploy/testnet-servers.json
 ```
 
+**Wire version 2, 2026-12-18.** Fresh devtool wallets, identities and homes; no `--no-tor`.
 Three processes set up a 2-of-3 wallet through the Mumbai Post server, each with its own Tor
-client. All have the policy ID
-`3e29bc72598d9d7550d4fad1f97fb256956357c40ea72af2e21c130a14414e0f` and the address
+client, in 7 min 9 s. Each holds Ready statements from all three over the same
+acknowledgements, and none caught or refused anyone. All have the policy ID
+`cfc5d39745ba76870394189d2687f423807d48f9d059f4bfade17852ab21050b` and the address
 
 ```
-tutest1tdsd2899p0gqluc3pk7j5vn0eay8ark9pdquccda5klnuvgf5k9ygx0fa6x038sv9l7nfafj0yau2e9fycr28jwe
+tutest1jr5fxgwh6ecpjv0cz4jpadqw3gqgkntj7t6r472e4cp74936mdn0edmpnp9vrns2pu007u6u643syx8z5yz3clju
 ```
-
-The wallet was then funded and spent, every message again over Tor and the public Post
-server:
 
 | Step | Who | Result |
 |---|---|---|
-| Pay 0.1 TAZ to the address | Alice's devtool wallet | `6465f157346acaecec5d7ced20b887613b60ae6e74466fe7f64ae946d4b74076`, height 4,755,312 |
-| `propose` | Bob | Proposal `5ebee6e6...`: 0.0998 TAZ to a transparent address, fee 20,000 zatoshis |
+| Faucet, 0.125 TAZ | Valar, to Alice's devtool wallet | `dfd84120fecc3a5b8ada25d638ebfb024f2cc17a2701f46df959c8533386588f` |
+| Pay 0.1 TAZ to the address | Alice's devtool wallet, over Tor | `921eec8edfa1471762c35565fb524eb10ded9dafd591ec90be31344873f7de5f`, height 4,758,386 |
+| `propose` | Bob | Proposal `da64c08d...`: 0.0998 TAZ to Alice's transparent address, fee 20,000 zatoshis |
 | `sign` | Alice | Signed copy to all |
-| `finalize` | Carol | Refused: 1 of 2 signatures |
+| `finalize` | Carol | Refused: "the proposal has 1 of 2 signatures" |
 | `sign` | Carol | Signed copy to all |
-| `finalize` | Bob | `0f05ac8eaa85b9eec73a5ae6cccf7317d1c992444a713f0a01e3479f8e4ed42a`, height 4,755,319 |
+| `finalize` | Bob | `dbb7b992e3f328be67487cb859dd371521e38a72ac86948872c70f51fd0a4067`, height 4,758,407 |
 
-The transaction is version 7 and 15,895 bytes. `testnet.zec.rocks` and the explorer
-testnet.cipherscan.app both show it as mined. From `propose` to `finalize` it took about two
-and a half minutes. `sign` ran with `--yes`, because a script drove it. The attacks were not
-repeated on Testnet.
+Both transactions are version 7 (9,247 and 15,895 bytes). testnet.cipherscan.app shows both
+as confirmed and canonical. From `propose` to `finalize` it took four minutes. `sign` ran with
+`--yes`, because a script drove it. The attacks were not repeated on Testnet.
+
+**M1 Tor path verified on testnet.** devtool printed "Connecting to testnet.zec.rocks:443 over
+Tor" for `wallet init` and `sync`; `send` ran with `--connection tor` too. Cosign shows devtool's output only when it fails,
+so a second `propose` after the spend was used as a probe: it failed with "no unspent coin",
+and the devtool output it showed begins with that same line. The wallets were set up without
+`--no-tor`, so `propose` and `finalize --broadcast` ran with `--connection=tor`.
+
+The milestone 1 run (wire version 1, 2026-12-17) spent
+`0f05ac8eaa85b9eec73a5ae6cccf7317d1c992444a713f0a01e3479f8e4ed42a` at height 4,755,319.
 
 **Getting test coins.** Use https://faucet.testnet.valargroup.dev (0.125 TAZ a day, pays
 Unified Addresses). On 2026-12-17 fauzec.com was on another chain since the NU8 split: it

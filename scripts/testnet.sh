@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Sets up a 2-of-3 wallet on the public Testnet: three cosigners on this machine,
 # each with its own home, devtool wallet and Tor client, over a public Post server.
+# devtool reaches lightwalletd over Tor too.
 #
 #   scripts/testnet.sh <dir> <post-servers.json> [deps-dir]
 #
@@ -32,7 +33,7 @@ setup() {
 
 for who in Alice Bob Carol; do
   [ -e "$dir/$who.wallet" ] || "$ZCASH_DEVTOOL" wallet -w "$dir/$who.wallet" init --name "$who" \
-    -i "$dir/$who.identity" -n test -s "$server" </dev/null
+    -i "$dir/$who.identity" -n test -s "$server" --connection tor </dev/null
   [ -e "$dir/$who.home/identity.json" ] || cosign "$who" identity --name "$who" --card "$dir/$who.card"
 done
 [ -e "$dir/code" ] || setup Alice init | tee /dev/stderr | sed -n 's/^Join code: //p' >"$dir/code"
