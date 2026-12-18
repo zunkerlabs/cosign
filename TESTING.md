@@ -1,21 +1,34 @@
 # Testing
 
-## Results, 2026-12-17
+## Results, 2026-12-18 (milestone 2, wire version 3)
 
 macOS 26 (arm64, 8 cores, 8 GB), Rust 1.100.1, the components of
-[scripts/pins.sh](scripts/pins.sh): devtool PR #283 at `23870ea`, librustzcash at
-`ce4f4a9`, Post at `d590796`, Zebra v8.0.0 at `55fd7f7`, lightwalletd at `8e77e25`.
+[scripts/pins.sh](scripts/pins.sh): devtool main at `8bb1378` (the merge of PR #283, on the
+released librustzcash crates), Post at `d590796`, Zebra v8.0.0 at `55fd7f7`, lightwalletd
+at `8e77e25`.
 
 | | Result |
 |---|---|
-| Unit tests | 7 of 7 pass, among them the RFC 10073 vectors and the NIST ACVP ML-DSA-65 vectors |
-| Protocol tests (`tests/flow.rs`) | 25 of 25 pass |
-| Regtest end to end (`tests/e2e_regtest.py`) | 12 of 12 checks pass, in 5 min 46 s with debug builds (wire version 2) |
-| Public Testnet: setup, wire version 2 | **Done**: fresh 2-of-3 with the Ready round, over Tor and the public Post server, in 7 min 9 s |
-| Public Testnet: fund and spend, wire version 2 | **Done**: 2 of 3 signed, mined at height 4,758,407 |
-| M1 Tor path | **Verified on testnet**: devtool reached lightwalletd over Tor in every step, with no `--no-tor` |
-| Clippy with `-D warnings`, rustfmt, rustdoc | Clean |
-| Human review of the cryptography | **Not done** |
+| Unit tests | 16 of 16 pass, among them the RFC 10073 vectors, NIST ACVP ML-DSA-65, NIST ACVP ML-KEM-768 and the X-Wing draft vectors |
+| Protocol tests (`tests/flow.rs`) | 29 of 29 pass, all over encrypted frames |
+| Regtest end to end (`tests/e2e_regtest.py`) | 12 of 12 checks pass (wire version 3); the setup of three concurrent processes took 48 s |
+| Public Testnet: setup, wire version 3 | **Done**: fresh 2-of-3 with the Ready round, over Tor and the public Post server, in 6 min 47 s |
+| Public Testnet: fund and spend, wire version 3 | **Done**: 2 of 3 signed, mined at height 4,759,366 |
+| Clippy with `-D warnings`, rustfmt, rustdoc, cargo-deny | Clean |
+| Human review of the cryptography | **Not done**; the encryption of version 3 is new |
+
+### The tests of milestone 2
+
+| Property | Tests |
+|---|---|
+| The KEM and its parts match their standards | `x_wing_draft_vectors` (the draft's 3 vectors, through the function Cosign calls), `nist_acvp_ml_kem_768_vectors` (keyGen, encapsulation, decapsulation with implicit rejection, both key checks) |
+| Tampering with either half of a ciphertext fails | `tampering_with_either_half_of_the_ciphertext_fails` (every byte of the header and of `ct_M` and `ct_X`, and a sample of the rest; halves swapped from another encapsulation) |
+| No classical-only or post-quantum-only downgrade | `a_classical_only_or_post_quantum_only_downgrade_is_impossible`, `the_shared_secret_needs_both_halves` |
+| A ciphertext cannot be redirected to another recipient | `a_ciphertext_cannot_be_redirected_to_another_recipient`, `a_ciphertext_for_one_cosigner_cannot_be_redirected_to_another`, `a_frame_decrypts_for_its_recipient_only` |
+| A KEM key that is not signed is rejected | `a_kem_key_that_is_not_signed_is_rejected`, `a_session_with_an_unsigned_kem_key_does_not_load` |
+| Wire version 2 is rejected, with an error that says so | `messages_of_wire_version_2_are_rejected_with_a_clear_error`, `cards_and_identities_of_wire_version_2_are_refused_clearly` |
+| Nothing travels in clear | `frames_travel_encrypted_to_their_recipient_only` |
+| The protocol is unchanged under encryption | the 25 earlier tests of `tests/flow.rs`, and the regtest run |
 
 Not tested: more than 3 cosigners, three separate machines (the processes were separate,
 the machine was one), Linux, and fuzzing of the frame parser.
@@ -35,21 +48,22 @@ python3 tests/e2e_regtest.py                 # Python 3.11 or later
 Zebra, lightwalletd and a Post Mailbox Server run on loopback. Alice, Bob and Carol have
 separate devtool wallets and Cosign homes, and every command is its own process. The script
 carries only cards, fingerprints and the join code between them. Post is reached without Tor
-here (`--post-loopback`, which Cosign allows for regtest wallets only).
+here (`--post-loopback`, which Cosign allows for regtest wallets only). The frames are
+encrypted as on Testnet.
 
 ```
 ok   a card that does not match the fingerprint is refused
 ok   a policy with a tampered key batch is refused by its owner and by the third cosigner
 ok   policies that differ between cosigners are refused by both
-ok   a key batch changed in transit is rejected
-ok   three concurrent processes set up a 2-of-3 wallet in 29 s
+ok   a key batch changed in transit is rejected: in the ciphertext, and in the content
+ok   three concurrent processes set up a 2-of-3 wallet in 48 s
 ok   all three show the same address
 ok   two payments of 60000000 zatoshis to the wallet are mined
 ok   sign shows the payment and the fee, and signs only after a yes
 ok   a signature from a non-member is rejected, also under a member's name
 ok   replayed messages are rejected
 ok   one signature does not make a transaction
-ok   two of three cosigners spent two coins; fee 40000 zatoshis; mined as 309940c5...
+ok   two of three cosigners spent two coins; fee 40000 zatoshis; mined as e9f4502abf44d30850528253c93f6d4e15c6a646e0915f4e5418c37ce13b0795
 ```
 
 The spend was proposed by Bob, signed by Alice and Carol, and finalized by Bob, who had not
@@ -86,10 +100,39 @@ have blocked a 2-of-3. It now ends a setup only. Covered by
 gRPC.
 
 ```sh
-scripts/testnet.sh homes/testnet-v2 <post>/deploy/testnet-servers.json
+scripts/testnet.sh homes/testnet-v3 <post>/deploy/testnet-servers.json
 ```
 
-**Wire version 2, 2026-12-18.** Fresh devtool wallets, identities and homes; no `--no-tor`.
+**Wire version 3, 2026-12-18.** Fresh devtool wallets, identities and homes; no `--no-tor`.
+Three processes set up a 2-of-3 wallet through the Mumbai Post server, each with its own Tor
+client, in 6 min 47 s, wallet and identity creation included. Each holds Ready statements
+from all three over the same acknowledgements; none caught, refused or rejected anything.
+All have the policy ID
+`a7e7a6e644db57418f2138d0fe4bcaa64afb891498760dba8f5c4075d7085e3d` and the address
+
+```
+tutest1msa9rw077q82eaj8pxh9qk0ve8fu2g65xjfe6zn3sxklyemgrr3v7ap7jrtezkt8mmn5sep0p70nhc649surq89w
+```
+
+| Step | Who | Result |
+|---|---|---|
+| Pay 0.02 TAZ to the address | The version 2 run's Alice devtool wallet, over Tor | `66041ae9e82d4b4c2ed8744548bd7454dd9b388057728c6951780217349a55b7`, height 4,759,360 |
+| `propose` | Bob | Proposal `349270b2...`: 0.0198 TAZ to Alice's new transparent address, fee 20,000 zatoshis |
+| `sign` | Alice | Signed copy to all |
+| `finalize` | Carol | Refused: "the proposal has 1 of 2 signatures" |
+| `sign` | Carol | Signed copy to all |
+| `finalize` | Bob | `8fe6c9f78afed5353c1872208fe91d031613e941be105a105cb8abebc60a0442`, height 4,759,366 |
+
+Both transactions are version 7 (9,247 and 15,895 bytes). The cipherscan API
+(`api.testnet.cipherscan.app/api/tx/<txid>`) reports both as `confirmed` and
+`isCanonical: true`. From `propose` to `finalize` it took two minutes; `sign` ran with
+`--yes`, because a script drove it. The attacks were not repeated on Testnet.
+
+The funding wallet was made by the devtool of PR #283 before its merge, on a librustzcash
+git revision. The merged devtool could read it only after `wallet upgrade`, which migrated
+its database to the released crates.
+
+**Wire version 2, 2026-12-18**, against devtool PR #283 before its merge. Fresh devtool wallets, identities and homes; no `--no-tor`.
 Three processes set up a 2-of-3 wallet through the Mumbai Post server, each with its own Tor
 client, in 7 min 9 s. Each holds Ready statements from all three over the same
 acknowledgements, and none caught or refused anyone. All have the policy ID
