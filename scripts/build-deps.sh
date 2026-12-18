@@ -24,8 +24,9 @@ checkout() {
 }
 
 checkout zcash-devtool "$DEVTOOL_REPO" "$DEVTOOL_REV"
-if grep 'zcash/librustzcash' "$deps/zcash-devtool/Cargo.lock" | grep -qv "#$LIBRUSTZCASH_REV\""; then
-  echo "zcash-devtool does not build against librustzcash $LIBRUSTZCASH_REV" >&2
+# The released librustzcash crates only: no git source may replace them.
+if grep -q 'git+https://github.com/zcash/librustzcash' "$deps/zcash-devtool/Cargo.lock"; then
+  echo "zcash-devtool $DEVTOOL_REV builds against a librustzcash git revision, not the released crates" >&2
   exit 1
 fi
 (cd "$deps/zcash-devtool" && cargo build --locked ${regtest:+--features regtest_support})
