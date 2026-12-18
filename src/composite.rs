@@ -45,14 +45,16 @@ impl SigningKey {
 
     /// From `mldsaSeed || tradSK`.
     pub fn from_bytes(bytes: &[u8; SECRET_KEY_LEN]) -> Self {
-        let (mut seed, mut ed) = (Zeroizing::new([0u8; 32]), Zeroizing::new([0u8; 32]));
+        // Copied only into buffers that are wiped on drop.
+        let mut seed: Zeroizing<Seed> = Zeroizing::new(Seed::default());
         seed.copy_from_slice(&bytes[..32]);
-        ed.copy_from_slice(&bytes[32..]);
-        let seed: Zeroizing<Seed> = Zeroizing::new((*seed).into());
+        let mut all = Zeroizing::new([0u8; SECRET_KEY_LEN]);
+        all.copy_from_slice(bytes);
+        let ed: &[u8; 32] = bytes[32..].try_into().expect("32 bytes");
         SigningKey {
             mldsa: Box::new(ml_dsa::SigningKey::from_seed(&seed)),
-            ed25519: ed25519_dalek::SigningKey::from_bytes(&ed),
-            bytes: Zeroizing::new(*bytes),
+            ed25519: ed25519_dalek::SigningKey::from_bytes(ed),
+            bytes: all,
         }
     }
 
@@ -196,5 +198,46 @@ mod tests {
         assert!(!pk.verify(b"d", m, &good));
         assert!(!pk.verify(b"c", b"massage", &good));
         assert!(!pk.verify(b"c", m, &good[1..]));
+    }
+
+    /// NIST ACVP vectors for ML-DSA-65 (FIPS 204): key generation from a seed,
+    /// and verification through the external, pure interface with a context,
+    /// the one that the composite uses. Most of the verification cases are
+    /// invalid signatures or messages, which must fail.
+    #[test]
+    fn nist_acvp_ml_dsa_65_vectors() {
+        let json: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/vectors/nist-acvp-mldsa65.json")).unwrap();
+        let hex = |v: &serde_json::Value, k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+        let cases = json["keyGen"].as_array().unwrap();
+        assert_eq!(cases.len(), 10);
+        for case in cases {
+            let seed: Seed = hex(case, "seed")[..].try_into().unwrap();
+            let sk = ml_dsa::SigningKey::<MlDsa65>::from_seed(&seed);
+            let pk = sk.expanded_key().verifying_key().encode();
+            assert_eq!(pk.as_slice(), hex(case, "pk"), "keyGen {}", case["tcId"]);
+        }
+        let cases = json["sigVer"].as_array().unwrap();
+        assert_eq!(cases.len(), 15);
+        let mut invalid = 0;
+        for case in cases {
+            let pk = EncodedVerifyingKey::<MlDsa65>::try_from(&hex(case, "pk")[..]).unwrap();
+            let pk = ml_dsa::VerifyingKey::<MlDsa65>::decode(&pk);
+            let signature = hex(case, "signature");
+            let verified = EncodedSignature::<MlDsa65>::try_from(&signature[..])
+                .ok()
+                .and_then(|s| ml_dsa::Signature::decode(&s))
+                .is_some_and(|s| {
+                    pk.verify_with_context(&hex(case, "message"), &hex(case, "context"), &s)
+                });
+            let expected = case["testPassed"].as_bool().unwrap();
+            assert_eq!(
+                verified, expected,
+                "sigVer {} {}",
+                case["tcId"], case["reason"]
+            );
+            invalid += usize::from(!expected);
+        }
+        assert_eq!(invalid, 12);
     }
 }

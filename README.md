@@ -9,11 +9,22 @@ cosigners have to exchange key batches, a policy, PCZTs and signed copies. devto
 these as files and leaves the exchange to its users, while ZIP 48 requires a channel that
 authenticates the sender. Cosign is that channel. It runs devtool, signs what it produces,
 and carries it end-to-end encrypted over [Zunker Post](https://github.com/zunkerlabs/post)
-mailboxes, through Tor.
+mailboxes, through Tor. devtool's own connection to lightwalletd also goes through Tor,
+unless you choose `--no-tor`.
 
-> **Testnet and regtest only.** Milestone 1. **The cryptography has not been reviewed by
-> a human cryptographer**, and it must be before anything here is merged, published or
-> relied on. There is no Mainnet option.
+## Security status
+
+- **Signatures are post-quantum (hybrid).** Every message carries an ML-DSA-65 and an
+  Ed25519 signature (RFC 10073 composite); a forger must break both.
+- **Transport encryption is classical, with no forward secrecy.** Messages are encrypted
+  by Post, whose key agreement is X25519. Someone who records the traffic today and has a
+  quantum computer later can read it: the policy, addresses and amounts, not your keys.
+  Whoever obtains a mailbox key later can read every message still held for it.
+- **Hybrid ML-KEM encryption is planned**, in Post, not in this milestone.
+- **Unreviewed.** No human cryptographer has reviewed the protocol or the code. It must be
+  reviewed before anything here is merged, published or relied on. See
+  [REVIEW.md](REVIEW.md) for the internal adversarial review and what it fixed.
+- **Testnet and regtest only.** There is no Mainnet option.
 
 ## What you do, and what it does
 
@@ -24,7 +35,8 @@ channel.
 | Command | What happens |
 |---|---|
 | `identity` | Creates your identity; prints its fingerprint and writes its card |
-| `init` / `join` | Issues your key batch and sends it to everyone; builds and compares the policy; acknowledges it; records it in devtool once all n acknowledged |
+| `expect` | Lists the cosigners of a wallet you will join, so their messages are kept until you do |
+| `init` / `join` | Issues your key batch and sends it to everyone; builds and compares the policy; acknowledges it; records it in devtool once all n acknowledged; says Ready; done when all n said Ready over the same acknowledgements |
 | `address` | Shows an address of the wallet |
 | `propose` | devtool makes the PCZT; it goes to everyone |
 | `sign` | devtool shows the payment and the fee and asks; the signed copy goes to everyone |
@@ -38,13 +50,18 @@ channel.
 - **A coordinator that cheats.** The coordinator gets no special trust. Your Cosign builds
   the policy itself, from the key batch each cosigner sent *you*, and refuses the
   coordinator's if one byte differs: a swapped key, a lower threshold, an extra cosigner.
-- **A coordinator that tells different people different things.** Every cosigner signs the
-  hash of the policy it built. Until you hold that signature from all n cosigners, over
-  the same hash and the same key batches, no command will show an address, propose, sign
-  or finalize. If one differs, the setup is refused for good.
+- **Anyone who tells different people different things.** Every cosigner signs the hash
+  of the policy it built and the key batches it used, and then signs that it holds the
+  same n such acknowledgements (Ready). No address is shown until you hold a Ready from
+  all n, all over the same acknowledgements. Two contradicting messages from one cosigner
+  are proof: Cosign names it to you and to the others, and no address is ever shown.
+  Once the cosigners said Ready, nobody can make the others stop signing.
 - **Someone on the network, or the mailbox server.** They cannot read messages, or change,
   forge, replay or redirect them without Cosign rejecting it. They do not see your IP
-  address, because requests go through Tor.
+  address: Post requests go through Tor, and so do devtool's requests to the lightwalletd
+  server, unless you set the wallet up with `--no-tor`; then that server sees your IP
+  address and which transactions you fetch and send. A setup without Tor fails rather
+  than falling back. A server on localhost (regtest) is reached directly.
 - **A quantum computer that forges signatures.** Every message needs a valid Ed25519
   *and* a valid ML-DSA-65 signature.
 
@@ -63,7 +80,7 @@ channel.
   the PCZTs: your addresses and amounts, not your keys. See
   [DESIGN-NOTES.md](DESIGN-NOTES.md).
 - **Being blocked.** During the setup any cosigner can stop it, by staying silent or
-  contradicting itself. A server can withhold messages, and anyone who knows your mailbox
+  contradicting itself (which names it). A server can withhold messages, and anyone who knows your mailbox
   address can use up its hourly quota. `status` lists messages that are missing;
   `status --resend` sends them again.
 
@@ -92,7 +109,14 @@ zunker-cosign init --wallet Treasury --threshold 2-of-3 --keys 3 --network test 
   --devtool-wallet alice.wallet --devtool-identity alice.key --server testnet.zec.rocks:443
 ```
 
-It prints a join code. Bob (and Carol, with the names changed) joins:
+It prints a join code. Until Bob joins, his Cosign deletes messages from anyone it does not
+know, so he lists the cosigners first:
+
+```sh
+zunker-cosign expect --wallet Treasury --cosigner alice.card=$ALICE --cosigner carol.card=$CAROL
+```
+
+Then Bob (and Carol, with the names changed) joins:
 
 ```sh
 zunker-cosign join --wallet Treasury --threshold 2-of-3 --keys 3 --network test \
@@ -116,7 +140,8 @@ zunker-cosign finalize --wallet Treasury                     # anyone
 
 | | |
 |---|---|
-| [SPEC.md](SPEC.md) | The wire protocol, version 1 |
+| [SPEC.md](SPEC.md) | The wire protocol, version 2 |
+| [REVIEW.md](REVIEW.md) | The adversarial review of milestone 1, and what was fixed |
 | [TESTING.md](TESTING.md) | How to run the tests, and the results |
 | [DESIGN-NOTES.md](DESIGN-NOTES.md) | What should move to devtool, librustzcash or ZIP 48 |
 | [scripts/pins.sh](scripts/pins.sh) | Every external component, by commit |

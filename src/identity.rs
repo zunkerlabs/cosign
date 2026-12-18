@@ -246,8 +246,8 @@ impl Identity {
                 warning: "SECRET. Whoever has this file can act as this cosigner on the channel."
                     .into(),
                 name: self.card.name.clone(),
-                signing_secret: Zeroizing::new(hex::encode(*self.signing.to_bytes())),
-                mailbox_secret: Zeroizing::new(hex::encode(*self.mailbox)),
+                signing_secret: Zeroizing::new(hex::encode(&self.signing.to_bytes()[..])),
+                mailbox_secret: Zeroizing::new(hex::encode(&self.mailbox[..])),
             })
             .expect("strings serialize"),
         )

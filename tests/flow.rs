@@ -14,17 +14,24 @@ use zunker_cosign::channel::{Channel, PostChannel};
 use zunker_cosign::driver::Wallet;
 use zunker_cosign::frame::{seal, Envelope, Frame, Network, CHUNK_LEN};
 use zunker_cosign::identity::{Fingerprint, Identity};
-use zunker_cosign::message::{encode_signed_copy, BatchDigest, Kind, PolicyAck, ProposalId};
+use zunker_cosign::message::{
+    encode_signed_copy, BatchDigest, Evidence, Kind, PolicyAck, ProposalId, Ready, Refuse,
+    RefuseReason, Status,
+};
 use zunker_cosign::multisig::{Checked, DevtoolConfig, Multisig};
-use zunker_cosign::session::{NotUsable, Phase, PolicyId, Reject, Session, Terms, TermsError};
-use zunker_cosign::store::Home;
+use zunker_cosign::session::{
+    NotUsable, Phase, PolicyId, Reject, Session, SessionId, Terms, TermsError, MAX_PARTIAL,
+    MAX_PCZT, MAX_SENDER_BYTES, MAX_STORED_BYTES,
+};
+use zunker_cosign::store::{Home, MAX_HELD_PER_SENDER, MAX_SESSION_JSON};
 use zunker_server::{Config, CoreVerifier, Server, SqliteStore, SystemClock};
 
 const NAMES: [&str; 3] = ["Alice", "Bob", "Carol"];
 
 // ---- A model of devtool ---------------------------------------------------
 
-/// Batches are a header, the name and random bytes; a policy lists them.
+/// Batches are devtool's header (type 2, regtest), the name and random bytes;
+/// a policy lists them.
 struct Model {
     own: RefCell<Vec<u8>>,
     accepted: RefCell<Vec<PolicyId>>,
@@ -33,7 +40,13 @@ struct Model {
 fn model_batch(name: &str) -> Vec<u8> {
     let mut keys = [0u8; 80];
     getrandom::fill(&mut keys).unwrap();
-    [b"ZPQM\x01\x01\x02", name.as_bytes(), &keys].concat()
+    [
+        &b"ZPQM\x01\x02\x02"[..],
+        &[name.len() as u8],
+        name.as_bytes(),
+        &keys,
+    ]
+    .concat()
 }
 
 fn model_policy(required: u8, batches: &[Vec<u8>]) -> Vec<u8> {
@@ -138,10 +151,14 @@ impl Party {
 }
 
 fn terms(ids: &[&'static Identity], name: &str, code: &str) -> Terms {
+    terms_k(ids, name, code, 2)
+}
+
+fn terms_k(ids: &[&'static Identity], name: &str, code: &str, required: u8) -> Terms {
     Terms {
         name: name.into(),
         network: Network::Regtest,
-        required: 2,
+        required,
         keys: 1,
         roster: ids.iter().map(|i| i.card().clone()).collect(),
         coordinator: ids[0].card().fingerprint(),
@@ -154,12 +171,17 @@ fn identity(name: &str) -> &'static Identity {
 }
 
 fn parties() -> Vec<Party> {
-    let ids: Vec<_> = NAMES.iter().map(|n| identity(n)).collect();
+    parties_of(&NAMES, 2)
+}
+
+/// Cosigners of a `required`-of-`names.len()` wallet; the first is the coordinator.
+fn parties_of(names: &[&str], required: u8) -> Vec<Party> {
+    let ids: Vec<_> = names.iter().map(|n| identity(n)).collect();
     ids.iter()
         .map(|id| {
             let dir = TempDir::new().unwrap();
             let home: &'static Home = Box::leak(Box::new(Home::open(dir.path()).unwrap()));
-            let terms = terms(&ids, "Treasury", &"ab".repeat(16));
+            let terms = terms_k(&ids, "Treasury", &"ab".repeat(16), required);
             let me = id.card().fingerprint();
             let session = Session::new(terms, me, DevtoolConfig::default()).unwrap();
             home.create_session(&session).unwrap();
@@ -181,13 +203,30 @@ fn parties() -> Vec<Party> {
 
 async fn ready() -> (Net, Vec<Party>) {
     let (net, mut p) = (Net::default(), parties());
-    for _ in 0..5 {
-        for party in &mut p {
-            party.round(&net).await;
-        }
-    }
+    settle(&net, &mut p).await;
     assert!(p.iter().all(|p| p.phase() == Phase::Active));
     (net, p)
+}
+
+/// Rounds of everyone, until nothing is in flight.
+async fn settle(net: &Net, p: &mut [Party]) {
+    for _ in 0..10 {
+        for party in p.iter_mut() {
+            party.round(net).await;
+        }
+    }
+}
+
+/// Takes the frames out of `who`'s mailbox, for changing them on the way.
+fn take_mail(net: &Net, who: &Party) -> Vec<Vec<u8>> {
+    let name = who.wallet.identity.card().mailbox();
+    net.0.borrow_mut().remove(name).unwrap_or_default()
+}
+
+/// Puts frames into `who`'s mailbox.
+fn put_mail(net: &Net, who: &Party, frames: Vec<Vec<u8>>) {
+    let name = who.wallet.identity.card().mailbox().to_owned();
+    net.0.borrow_mut().entry(name).or_default().extend(frames);
 }
 
 /// The frames of one message from `from` to `to`, outside `from`'s session state.
@@ -256,7 +295,7 @@ async fn three_cosigners_set_up_over_a_post_server() {
             .unwrap()
         })
         .collect();
-    for _ in 0..5 {
+    for _ in 0..8 {
         for (party, channel) in p.iter_mut().zip(&mut channels) {
             party.wallet.round(channel, &party.model).await.unwrap();
         }
@@ -319,9 +358,7 @@ async fn no_policy_is_usable_before_every_acknowledgement() {
         assert!(p[i].wallet.usable_policy_file().is_err());
         assert!(p[i].model.accepted.borrow().is_empty());
     }
-    for i in [2, 0, 1, 2] {
-        p[i].round(&net).await;
-    }
+    settle(&net, &mut p).await;
     assert!(p.iter().all(|p| p.phase() == Phase::Active));
 }
 
@@ -472,6 +509,12 @@ async fn a_policy_that_differs_between_cosigners_is_refused() {
         let why = p[i].wallet.session.refused().unwrap();
         assert!(why.contains("acknowledged a different policy"), "{why}");
         assert!(p[i].model.accepted.borrow().is_empty());
+    }
+    // Their refusals carry the batch frame that each got from Alice: two
+    // different batches, both signed by her. Each of them now names her.
+    settle(&net, &mut p[1..]).await;
+    for i in [1, 2] {
+        assert_eq!(p[i].wallet.session.caught(), ["Alice"]);
     }
 }
 
@@ -705,10 +748,17 @@ async fn an_acknowledgement_counts_only_for_its_signer_and_content() {
     let (bob, alice) = (p[1].wallet.identity, p[0].me());
     let second = PolicyAck::sign(bob, s.terms.id(), id, changed).unwrap();
     let frame = forge(bob, &s, alice, Kind::PolicyAck, 51, &second.encode());
-    let conflict = Err(Reject::Conflict("Bob".into(), Kind::PolicyAck));
-    // In a finished wallet that changes nothing: one cosigner cannot block it.
-    assert_eq!(p[0].wallet.session.ingest(&frame[0]), conflict);
+    let caught = Err(Reject::Equivocation("Bob".into(), Kind::PolicyAck));
+    assert_eq!(p[0].wallet.session.ingest(&frame[0]), caught);
+    // Bob is caught, so no new address is shown; but Alice said Ready, so she
+    // still proposes and signs: one cosigner cannot lock the coins in it.
+    assert_eq!(p[0].wallet.session.caught(), ["Bob"]);
     assert_eq!(p[0].phase(), Phase::Active);
+    assert_eq!(
+        p[0].wallet.session.address_policy().unwrap_err(),
+        NotUsable::Equivocated("Bob".into())
+    );
+    assert!(p[0].wallet.session.signing_policy().is_ok());
 }
 
 #[tokio::test]
@@ -718,9 +768,10 @@ async fn a_second_key_batch_during_the_setup_ends_it() {
     let mut alice = p[0].wallet.session.clone();
     let batch = |seq| forge(bob, &s, p[0].me(), Kind::KeyBatch, seq, &model_batch("Bob")).remove(0);
     assert_eq!(alice.ingest(&batch(1)), Ok(Some(Kind::KeyBatch)));
-    let conflict = Err(Reject::Conflict("Bob".into(), Kind::KeyBatch));
-    assert_eq!(alice.ingest(&batch(2)), conflict);
+    let caught = Err(Reject::Equivocation("Bob".into(), Kind::KeyBatch));
+    assert_eq!(alice.ingest(&batch(2)), caught);
     assert_eq!(alice.phase(), Phase::Refused);
+    assert_eq!(alice.caught(), ["Bob"]);
     assert_eq!(alice.ingest(&batch(3)), Err(Reject::SetupRefused));
 }
 
@@ -748,4 +799,398 @@ fn different_terms_give_different_sessions() {
     let mut twice = base();
     twice.roster[1] = twice.roster[0].clone();
     assert_eq!(twice.checked().unwrap_err(), TermsError::Repeated);
+}
+
+// ---- Equivocation and the Ready round (REVIEW.md H1) ----------------------
+
+/// The attack of REVIEW.md H1: Carol acknowledges the right batches to Alice
+/// and other batches to Bob. Without the Ready round, Alice showed an address
+/// and Bob refused for good. Now nobody ever shows an address, and both
+/// honest cosigners name Carol, from two acknowledgements that she signed.
+#[tokio::test]
+async fn split_acknowledgements_never_show_an_address_and_name_the_cheater() {
+    let (net, mut p) = (Net::default(), parties());
+    for _ in 0..2 {
+        for party in p.iter_mut() {
+            party.round(&net).await;
+        }
+    }
+    assert!(p.iter().all(|x| x.wallet.session.has_acknowledged()));
+    let carol = p[2].me();
+    assert!(!p[1].wallet.session.received(&carol).1);
+    let s = p[2].wallet.session.clone();
+    let mut swapped = 0;
+    let mail: Vec<Vec<u8>> = take_mail(&net, &p[1])
+        .into_iter()
+        .flat_map(|f| {
+            let h = Frame::parse(&f).unwrap().header;
+            if h.sender != carol || h.kind != Kind::PolicyAck {
+                return vec![f];
+            }
+            let mut digests: Vec<BatchDigest> = s
+                .all_batches()
+                .unwrap()
+                .iter()
+                .map(|(_, b)| BatchDigest::of(b))
+                .collect();
+            digests[0] = BatchDigest([7; 32]);
+            let id = s.policy_id().unwrap();
+            let other = PolicyAck::sign(p[2].wallet.identity, s.terms.id(), id, digests).unwrap();
+            swapped += 1;
+            forge(
+                p[2].wallet.identity,
+                &s,
+                p[1].me(),
+                Kind::PolicyAck,
+                h.seq,
+                &other.encode(),
+            )
+        })
+        .collect();
+    assert_eq!(swapped, 1);
+    put_mail(&net, &p[1], mail);
+    settle(&net, &mut p).await;
+    for party in &p {
+        assert!(party.wallet.address_policy_file().is_err());
+        assert!(party.wallet.usable_policy_file().is_err());
+        assert_ne!(party.phase(), Phase::Active);
+    }
+    assert_eq!(p[1].phase(), Phase::Refused);
+    for i in [0, 1] {
+        assert_eq!(p[i].wallet.session.caught(), ["Carol"], "cosigner {i}");
+    }
+    // Alice said Ready before she knew, and still waits for Bob's, which never comes.
+    assert!(p[0].wallet.session.said_ready());
+    assert!(matches!(
+        p[0].wallet.session.usable_policy(),
+        Err(NotUsable::NotReady(_))
+    ));
+}
+
+/// Carol is honest up to the Ready round, then sends Bob a Ready statement
+/// that carries a second acknowledgement of her own. Bob and Alice catch her.
+/// Alice may have seen n Ready statements already, so the coins must stay
+/// spendable: Alice can still propose and Bob can still sign, but no new
+/// address is shown.
+#[tokio::test]
+async fn equivocation_in_the_ready_round_is_caught_and_the_coins_stay_spendable() {
+    let (net, mut p) = (Net::default(), parties());
+    for _ in 0..8 {
+        for party in p.iter_mut() {
+            party.round(&net).await;
+        }
+        if p[2].wallet.session.said_ready() {
+            break;
+        }
+    }
+    assert!(p[2].wallet.session.said_ready());
+    let (carol, s) = (p[2].wallet.identity, p[2].wallet.session.clone());
+    let fingerprints = s.terms.fingerprints();
+    let index = fingerprints.iter().position(|f| *f == p[2].me()).unwrap();
+    // Carol's Ready to Bob is held back until Bob said Ready himself, and
+    // then replaced.
+    let (carols, rest): (Vec<_>, Vec<_>) = take_mail(&net, &p[1]).into_iter().partition(|f| {
+        let h = Frame::parse(f).unwrap().header;
+        h.sender == p[2].me() && h.kind == Kind::Ready
+    });
+    assert_eq!(carols.len(), 1);
+    put_mail(&net, &p[1], rest);
+    while !p[1].wallet.session.said_ready() {
+        for i in [0, 1] {
+            p[i].round(&net).await;
+        }
+    }
+    let frame = Frame::parse(&carols[0]).unwrap();
+    let mut ready = Ready::decode(frame.chunk, 3).unwrap();
+    let mut digests = ready.acks[index].batches.clone();
+    digests.reverse();
+    ready.acks[index] = PolicyAck::sign(carol, s.terms.id(), ready.policy, digests).unwrap();
+    let second = Ready::sign(carol, s.terms.id(), &fingerprints, ready.policy, ready.acks).unwrap();
+    let seq = frame.header.seq;
+    put_mail(
+        &net,
+        &p[1],
+        forge(carol, &s, p[1].me(), Kind::Ready, seq, &second.encode()),
+    );
+    settle(&net, &mut p).await;
+
+    for i in [0, 1] {
+        let w = &p[i].wallet;
+        assert_eq!(w.session.caught(), ["Carol"], "cosigner {i}");
+        assert!(
+            w.session.refused().is_none(),
+            "cosigner {i} said Ready, so it never refuses"
+        );
+        assert_eq!(
+            w.session.address_policy().unwrap_err(),
+            if i == 0 {
+                NotUsable::Equivocated("Carol".into())
+            } else {
+                NotUsable::NotReady(vec!["Carol".into()])
+            }
+        );
+        assert!(w.address_policy_file().is_err());
+        assert!(w.session.signing_policy().is_ok());
+    }
+    // Bob never saw the same Ready statements as the others, so he cannot
+    // propose; Alice can, and Bob signs.
+    assert!(p[1].wallet.session.usable_policy().is_err());
+    let alice = p[0].wallet.identity;
+    let id = p[0]
+        .wallet
+        .session
+        .add_own_proposal(1, b"pczt".to_vec())
+        .unwrap();
+    p[0].wallet
+        .session
+        .broadcast(alice, Kind::PcztProposal, 1, b"pczt")
+        .unwrap();
+    settle(&net, &mut p).await;
+    assert!(p[1].wallet.session.proposal(id).is_some());
+    assert!(p[1]
+        .wallet
+        .session
+        .add_own_copy(id, b"signed".to_vec())
+        .is_ok());
+}
+
+/// Evidence is checked on receipt: an accusation must carry two messages that
+/// the accused really signed and that contradict each other.
+#[tokio::test]
+async fn an_accusation_needs_real_evidence() {
+    let (_, mut p) = ready().await;
+    let (bob, s, alice, carol) = (
+        p[1].wallet.identity,
+        p[1].wallet.session.clone(),
+        p[0].me(),
+        p[2].me(),
+    );
+    let id = s.policy_id().unwrap();
+    let digests: Vec<_> = roster_batches(&s)
+        .iter()
+        .map(|(_, b)| BatchDigest::of(b))
+        .collect();
+    let mut other = digests.clone();
+    other.reverse();
+    // Bob signs both "acknowledgements of Carol" himself.
+    let forged = Refuse {
+        reason: RefuseReason::Equivocation,
+        accused: Some(carol),
+        evidence: vec![
+            Evidence::Ack(
+                carol,
+                PolicyAck::sign(bob, s.terms.id(), id, digests).unwrap(),
+            ),
+            Evidence::Ack(
+                carol,
+                PolicyAck::sign(bob, s.terms.id(), id, other.clone()).unwrap(),
+            ),
+        ],
+    };
+    let frame = forge(bob, &s, alice, Kind::Refuse, 80, &forged.encode()).remove(0);
+    let got = p[0].wallet.session.ingest(&frame);
+    assert_eq!(got, Err(Reject::BadBody("Bob".into(), Kind::Refuse)));
+    assert!(p[0].wallet.session.caught().is_empty());
+    assert!(p[0].wallet.session.peer_refusals().is_empty());
+    // A real second acknowledgement of Carol's is evidence, whoever passes it on.
+    let real = Refuse {
+        reason: RefuseReason::Equivocation,
+        accused: Some(carol),
+        evidence: vec![Evidence::Ack(
+            carol,
+            PolicyAck::sign(p[2].wallet.identity, s.terms.id(), id, other).unwrap(),
+        )],
+    };
+    let frame = forge(bob, &s, alice, Kind::Refuse, 81, &real.encode()).remove(0);
+    assert_eq!(p[0].wallet.session.ingest(&frame), Ok(Some(Kind::Refuse)));
+    assert_eq!(p[0].wallet.session.caught(), ["Carol"]);
+}
+
+#[tokio::test]
+async fn honest_wallets_of_2_of_3_and_3_of_5_complete() {
+    let five = ["Alice", "Bob", "Carol", "Dave", "Erin"];
+    for (names, k) in [(&NAMES[..], 2), (&five[..], 3)] {
+        let (net, mut p) = (Net::default(), parties_of(names, k));
+        settle(&net, &mut p).await;
+        let ids: Vec<_> = p
+            .iter()
+            .map(|x| x.wallet.session.address_policy().unwrap().1)
+            .collect();
+        assert!(ids.iter().all(|id| *id == ids[0]));
+        for x in &p {
+            assert_eq!(x.phase(), Phase::Active);
+            assert!(x.wallet.session.caught().is_empty());
+            assert!(x.wallet.session.peer_refusals().is_empty());
+            assert_eq!(x.wallet.session.rejections(), [] as [String; 0]);
+            assert!(x.wallet.address_policy_file().is_ok());
+            assert_eq!(*x.model.accepted.borrow(), [ids[0]]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_outbox_keeps_only_frames_not_yet_confirmed() {
+    let (_, p) = ready().await;
+    for x in &p {
+        let kinds: Vec<_> = x.wallet.session.outbox.iter().map(|o| o.kind).collect();
+        // Each other cosigner said Ready, which needs every setup message.
+        assert!(!kinds.iter().any(|k| matches!(
+            k,
+            Some(Kind::KeyBatch | Kind::PolicyProposal | Kind::PolicyAck)
+        )));
+        assert_eq!(kinds, [Some(Kind::Ready), Some(Kind::Ready)]);
+    }
+}
+
+// ---- Smaller rules of REVIEW.md -------------------------------------------
+
+#[test]
+fn a_key_batch_under_another_name_is_refused_and_names_its_sender() {
+    let p = parties();
+    let (bob, s) = (p[1].wallet.identity, p[1].wallet.session.clone());
+    let mut alice = p[0].wallet.session.clone();
+    let frame = forge(bob, &s, p[0].me(), Kind::KeyBatch, 1, &model_batch("Carol")).remove(0);
+    let got = alice.ingest(&frame);
+    assert_eq!(got, Err(Reject::BadBody("Bob".into(), Kind::KeyBatch)));
+    assert_eq!(alice.phase(), Phase::Refused);
+    let why = alice.refused().unwrap();
+    assert!(
+        why.starts_with("Bob sent a key batch with another name"),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn a_status_must_name_a_proposal_of_this_policy() {
+    let (_, mut p) = ready().await;
+    let (bob, s, alice) = (p[1].wallet.identity, p[1].wallet.session.clone(), p[0].me());
+    let unknown = Status::broadcast(ProposalId([3; 32]), vec![1; 32]).encode();
+    let frame = forge(bob, &s, alice, Kind::Status, 70, &unknown).remove(0);
+    let got = p[0].wallet.session.ingest(&frame);
+    assert_eq!(got, Err(Reject::BadBody("Bob".into(), Kind::Status)));
+    let envelope = Envelope {
+        kind: Kind::Status,
+        network: Network::Regtest,
+        session: s.terms.id(),
+        policy: PolicyId([9; 32]),
+        recipient: alice,
+        seq: 71,
+        created: 0,
+    };
+    let frame = seal(bob, &envelope, &unknown).unwrap().remove(0);
+    let got = p[0].wallet.session.ingest(&frame);
+    assert_eq!(got, Err(Reject::OtherPolicy("Bob".into())));
+    assert_eq!(p[0].wallet.session.reported_txid(ProposalId([3; 32])), None);
+}
+
+// ---- Limits (REVIEW.md M2 and M3) ------------------------------------------
+
+/// A cosigner floods another with large proposals and incomplete messages.
+/// Each is rejected with a clear error once its share is full, the state stays
+/// within its limits, and other cosigners' messages still get in.
+#[tokio::test]
+async fn a_cosigner_cannot_grow_the_state_past_its_limits() {
+    let (_, mut p) = ready().await;
+    let (bob, s, alice) = (p[1].wallet.identity, p[1].wallet.session.clone(), p[0].me());
+    let mut full = 0;
+    for i in 0..40u64 {
+        let mut pczt = vec![0u8; MAX_PCZT];
+        pczt[..8].copy_from_slice(&i.to_le_bytes());
+        for f in forge(bob, &s, alice, Kind::PcztProposal, 100 + i, &pczt) {
+            if let Err(Reject::Full(who, why)) = p[0].wallet.session.ingest(&f) {
+                assert_eq!(who, "Bob");
+                assert!(why.contains(&MAX_SENDER_BYTES.to_string()), "{why}");
+                full += 1;
+                break;
+            }
+        }
+    }
+    assert!(full >= 30, "{full}");
+    // Only first chunks of large messages: none ever completes.
+    for i in 0..10u64 {
+        let big = vec![i as u8; zunker_cosign::frame::MAX_PAYLOAD];
+        let first = forge(bob, &s, alice, Kind::Refuse, 200 + i, &big).remove(0);
+        let _ = p[0].wallet.session.ingest(&first);
+    }
+    let a = &p[0].wallet.session;
+    assert!(a.sender_bytes(&p[1].me()) <= MAX_SENDER_BYTES);
+    assert!(a.stored_bytes() <= MAX_STORED_BYTES);
+    assert!(a
+        .rejections()
+        .iter()
+        .any(|r| r.contains("rejected a message of Bob")));
+    assert!(a.proposals().len() <= MAX_SENDER_BYTES / MAX_PCZT);
+    let _ = MAX_PARTIAL;
+    // The saved state is within twice Bob's share, plus the setup.
+    p[0].wallet.save().unwrap();
+    let path = p[0].wallet.file("session.json").unwrap();
+    let size = std::fs::metadata(path).unwrap().len() as usize;
+    assert!(size <= 2 * MAX_SENDER_BYTES + 2 * 1024 * 1024, "{size}");
+    assert!(size < MAX_SESSION_JSON);
+    // Carol's share is her own.
+    let carol = p[2].wallet.identity;
+    let frame = forge(carol, &s, alice, Kind::PcztProposal, 50, b"small").remove(0);
+    assert_eq!(
+        p[0].wallet.session.ingest(&frame),
+        Ok(Some(Kind::PcztProposal))
+    );
+}
+
+/// Before a join, frames are held only from cosigners listed with `expect`,
+/// and only within the quotas. A stranger's frames are deleted at once, and
+/// never take the place of an expected cosigner's.
+#[test]
+fn strangers_cannot_crowd_out_held_messages_of_expected_cosigners() {
+    let dir = TempDir::new().unwrap();
+    let home = Home::open(dir.path()).unwrap();
+    let (dave, mallory) = (identity("Dave"), identity("Mallory"));
+    home.expect("Later", vec![dave.card().clone()]).unwrap();
+    let frame = |who: &Identity, session: u8, seq: u64| {
+        let envelope = Envelope {
+            kind: Kind::KeyBatch,
+            network: Network::Regtest,
+            session: SessionId([session; 32]),
+            policy: PolicyId::NONE,
+            recipient: Fingerprint([1; 32]),
+            seq,
+            created: 0,
+        };
+        seal(who, &envelope, b"batch").unwrap().remove(0)
+    };
+    let mut frames = Vec::new();
+    for i in 0..300u64 {
+        if i % 100 == 0 {
+            frames.push(frame(dave, 7, i + 1));
+        }
+        frames.push(frame(mallory, i as u8, 1));
+    }
+    // Mallory's signature under Dave's fingerprint.
+    let mut posing = frame(mallory, 7, 9);
+    posing[7 + 64..7 + 96].copy_from_slice(&dave.card().fingerprint().0);
+    frames.push(posing);
+    home.journal(&frames).unwrap();
+    let held = home.keep_held(&home.known_cards().unwrap()).unwrap();
+    assert_eq!((held.kept, held.unknown, held.over_quota), (3, 301, 0));
+    // Dave himself is held to his quota; his oldest frames stay.
+    let flood: Vec<_> = (0..100u64).map(|i| frame(dave, 8, 1000 + i)).collect();
+    home.journal(&flood).unwrap();
+    let held = home.keep_held(&home.known_cards().unwrap()).unwrap();
+    assert_eq!(held.kept, MAX_HELD_PER_SENDER);
+    assert_eq!(held.over_quota, 103 - MAX_HELD_PER_SENDER);
+    let first: Vec<_> = home
+        .inbox()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            Frame::parse(&std::fs::read(f).unwrap())
+                .unwrap()
+                .header
+                .session
+        })
+        .take(3)
+        .collect();
+    assert_eq!(first, [SessionId([7; 32]); 3]);
+    // Once joined, nobody is expected any more.
+    home.joined("Later").unwrap();
+    assert!(home.known_cards().unwrap().is_empty());
 }

@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::session::PolicyId;
 
@@ -16,17 +17,81 @@ macro_rules! args {
     ($($a:expr),* $(,)?) => { [$(OsString::from(AsRef::<OsStr>::as_ref(&$a))),*] };
 }
 
+/// The zcash-devtool commit that Cosign is built and tested against
+/// (`scripts/pins.sh`). It is part of every session ID.
+pub const DEVTOOL_COMMIT: &str = "23870ea42590c95502f5fc0ba50c7a698e7f434a";
+
 /// How to run devtool for one wallet.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DevtoolConfig {
     /// The `zcash-devtool` binary.
     pub binary: PathBuf,
+    /// Its SHA-256, checked before every run.
+    #[serde(default)]
+    pub sha256: String,
     /// This cosigner's devtool wallet directory.
     pub wallet: PathBuf,
     /// The age identity that decrypts its seed.
     pub identity: PathBuf,
     /// The lightwalletd server, `host:port`, for `propose` and `finalize`.
     pub server: Option<String>,
+    /// Reach the lightwalletd server without Tor. Only when given explicitly.
+    #[serde(default)]
+    pub no_tor: bool,
+}
+
+/// The SHA-256 of a file, in hex.
+fn sha256_of(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("opening the devtool binary {}", name_of(path)))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// The last part of a path: what may be shown without the user's directories.
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(|| "?".into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Checks the devtool binary against the pin file that `scripts/build-deps.sh`
+/// writes next to it, `<binary>.pin`: the pinned commit, and the binary's
+/// SHA-256. Returns the hash, which is then checked before every run.
+pub fn pin_devtool(binary: &Path) -> Result<String> {
+    let pin = binary.with_extension("pin");
+    let text = std::fs::read_to_string(&pin).with_context(|| {
+        format!(
+            "{} has no pin file {}; build devtool with scripts/build-deps.sh",
+            name_of(binary),
+            name_of(&pin)
+        )
+    })?;
+    let value = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
+            .map(str::trim)
+            .with_context(|| format!("{} has no {key} line", name_of(&pin)))
+    };
+    let commit = value("commit")?;
+    if commit != DEVTOOL_COMMIT {
+        bail!("this zcash-devtool was built from {commit}, but Cosign needs {DEVTOOL_COMMIT}; run scripts/build-deps.sh");
+    }
+    let expected = value("sha256")?;
+    let actual = sha256_of(binary)?;
+    if actual != expected {
+        bail!(
+            "the zcash-devtool binary does not match its pin file: it changed after it was built"
+        );
+    }
+    Ok(actual)
 }
 
 /// What `check` printed about a policy.
@@ -64,29 +129,59 @@ pub trait Multisig {
 pub struct Devtool(pub DevtoolConfig);
 
 impl Devtool {
-    fn command(&self) -> Command {
+    /// The command, after checking that the binary is the pinned one.
+    fn command(&self) -> Result<Command> {
+        if self.0.sha256.is_empty() || sha256_of(&self.0.binary)? != self.0.sha256 {
+            bail!("the zcash-devtool binary is not the one this wallet was set up with; refusing to run it");
+        }
         let mut c = Command::new(&self.0.binary);
         c.arg("wallet").arg("-w").arg(&self.0.wallet);
         c.args(["bonsai", "multisig"]);
-        c
+        Ok(c)
+    }
+
+    /// devtool's text with this machine's paths replaced by their file names.
+    fn redact(&self, text: &str, args: &[OsString]) -> String {
+        let mut paths: Vec<String> = [&self.0.binary, &self.0.wallet, &self.0.identity]
+            .iter()
+            .map(|p| p.display().to_string())
+            .chain(args.iter().map(|a| a.to_string_lossy().into_owned()))
+            .filter(|p| p.contains(std::path::MAIN_SEPARATOR))
+            .collect();
+        // Longest first, so that a directory does not cut a file inside it.
+        paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        paths.iter().fold(text.to_owned(), |text, p| {
+            text.replace(p.as_str(), &name_of(Path::new(p)))
+        })
     }
 
     /// Runs a command with its output captured; returns standard output.
     fn capture(&self, args: &[OsString]) -> Result<String> {
         let out = self
-            .command()
+            .command()?
             .args(args)
             .stdin(Stdio::null())
             .output()
-            .with_context(|| format!("running {}", self.0.binary.display()))?;
+            .context("running zcash-devtool")?;
         if !out.status.success() {
             bail!(
                 "zcash-devtool {} failed: {}",
                 args[0].to_string_lossy(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                self.redact(String::from_utf8_lossy(&out.stderr).trim(), args)
             );
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// devtool's option for reaching lightwalletd: over its built-in Tor
+    /// client, which fails if Tor cannot be reached, unless `--no-tor` was
+    /// given. devtool reaches a server on localhost directly either way.
+    fn connection(&self) -> &'static str {
+        if self.0.no_tor {
+            "--connection=direct"
+        } else {
+            "--connection=tor"
+        }
     }
 
     fn server(&self) -> Result<&str> {
@@ -120,14 +215,15 @@ impl Devtool {
             "--out",
             out,
             "-s",
-            server
+            server,
+            self.connection()
         ])
     }
 
     /// Signs `pczt`. devtool shows the payments and the fee on this terminal
     /// and asks; `yes` answers in advance.
     pub fn sign(&self, policy: &Path, pczt: &Path, out: &Path, yes: bool) -> Result<()> {
-        let mut c = self.command();
+        let mut c = self.command()?;
         c.arg("sign").arg("-i").arg(&self.0.identity);
         c.arg(policy).arg(pczt).arg("--out").arg(out);
         if yes {
@@ -146,7 +242,12 @@ impl Devtool {
         a.extend(copies.iter().map(OsString::from));
         a.extend(args!["--output", out]);
         if broadcast {
-            a.extend(args!["--broadcast", "-s", self.server()?]);
+            a.extend(args![
+                "--broadcast",
+                "-s",
+                self.server()?,
+                self.connection()
+            ]);
         }
         let shown = self.capture(&a)?;
         let txid = field(&shown, "Transaction ID: ")?;
@@ -232,5 +333,84 @@ impl Multisig for Devtool {
         .to_vec();
         a.extend(confirmed.iter().map(|c| format!("--confirmed={c}").into()));
         self.capture(&a).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_devtool(dir: &Path, commit: &str) -> PathBuf {
+        let binary = dir.join("zcash-devtool");
+        std::fs::write(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+        let hash = sha256_of(&binary).unwrap();
+        std::fs::write(
+            binary.with_extension("pin"),
+            format!("commit {commit}\nsha256 {hash}\n"),
+        )
+        .unwrap();
+        binary
+    }
+
+    #[test]
+    fn only_the_pinned_devtool_binary_runs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let binary = fake_devtool(dir.path(), DEVTOOL_COMMIT);
+        let sha256 = pin_devtool(&binary).unwrap();
+        assert_eq!(sha256, sha256_of(&binary).unwrap());
+
+        // Another commit, a changed binary, and no pin file are refused.
+        let other = tempfile::TempDir::new().unwrap();
+        let wrong = fake_devtool(other.path(), &"0".repeat(40));
+        assert!(pin_devtool(&wrong)
+            .unwrap_err()
+            .to_string()
+            .contains("built from"));
+        std::fs::write(&binary, b"#!/bin/sh\nexit 1\n").unwrap();
+        assert!(pin_devtool(&binary)
+            .unwrap_err()
+            .to_string()
+            .contains("does not match"));
+        std::fs::remove_file(binary.with_extension("pin")).unwrap();
+        assert!(pin_devtool(&binary)
+            .unwrap_err()
+            .to_string()
+            .contains("no pin file"));
+
+        // A wallet set up with one binary does not run another.
+        let devtool = Devtool(DevtoolConfig {
+            binary: binary.clone(),
+            sha256,
+            ..DevtoolConfig::default()
+        });
+        let err = devtool.address(Path::new("p"), 0).unwrap_err().to_string();
+        assert!(
+            err.contains("not the one this wallet was set up with"),
+            "{err}"
+        );
+        let unpinned = Devtool(DevtoolConfig {
+            binary,
+            ..DevtoolConfig::default()
+        });
+        assert!(unpinned.address(Path::new("p"), 0).is_err());
+    }
+
+    #[test]
+    fn devtool_errors_show_file_names_not_paths() {
+        let devtool = Devtool(DevtoolConfig {
+            binary: "/home/alice/deps/bin/zcash-devtool".into(),
+            wallet: "/home/alice/wallets/treasury".into(),
+            identity: "/home/alice/keys/age.txt".into(),
+            ..DevtoolConfig::default()
+        });
+        let args = args![
+            "check",
+            "/home/alice/.zunker-cosign/wallets/T/unacknowledged.policy"
+        ];
+        let text = "cannot read /home/alice/.zunker-cosign/wallets/T/unacknowledged.policy \
+                    with /home/alice/keys/age.txt in /home/alice/wallets/treasury";
+        let shown = devtool.redact(text, &args);
+        assert!(!shown.contains("/home/alice"), "{shown}");
+        assert!(shown.contains("unacknowledged.policy") && shown.contains("age.txt"));
     }
 }

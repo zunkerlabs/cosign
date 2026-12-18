@@ -11,7 +11,7 @@ use zunker_cosign::channel::{PostArgs, PostChannel};
 use zunker_cosign::driver::{show_policy, Round, Wallet};
 use zunker_cosign::frame::Network;
 use zunker_cosign::identity::{Card, Fingerprint};
-use zunker_cosign::multisig::{Devtool, DevtoolConfig};
+use zunker_cosign::multisig::{pin_devtool, Devtool, DevtoolConfig};
 use zunker_cosign::session::{Phase, Session, Terms};
 use zunker_cosign::store::Home;
 
@@ -63,6 +63,17 @@ enum Command {
         /// The join code that the coordinator's `init` printed.
         #[arg(long)]
         code: String,
+    },
+    /// Before you join a wallet: list its cosigners, so that their messages are
+    /// kept until you join. Messages from senders this home does not know are
+    /// deleted on arrival.
+    Expect {
+        #[command(flatten)]
+        which: Which,
+        /// A cosigner of that wallet, the coordinator too: its card file and
+        /// the fingerprint that it told you itself.
+        #[arg(long = "cosigner", value_name = "CARD=FINGERPRINT", required = true)]
+        cosigners: Vec<Peer>,
     },
     /// Fetch messages, take the next setup steps, and show the wallet.
     Status {
@@ -188,6 +199,11 @@ struct Setup {
     /// The lightwalletd server.
     #[arg(long, value_name = "HOST:PORT")]
     server: Option<String>,
+    /// Reach the lightwalletd server directly, not over Tor. Without this,
+    /// `propose` and `finalize` fail if Tor cannot be reached. A server on
+    /// localhost, as on regtest, is reached directly either way.
+    #[arg(long)]
+    no_tor: bool,
     #[command(flatten)]
     wait: Wait,
     /// Send the key batch and return; continue with `status --wait-ready`.
@@ -240,6 +256,16 @@ async fn main() -> Result<()> {
     let home = Home::open(&cli.home)?;
     match cli.command {
         Command::Identity { name, card } => identity(&home, name, card.as_deref()),
+        Command::Expect { which, cosigners } => {
+            let names: Vec<String> = cosigners.iter().map(|p| p.0.name().to_owned()).collect();
+            home.expect(&which.wallet, cosigners.into_iter().map(|p| p.0).collect())?;
+            println!(
+                "Messages from {} are kept until you join {}.",
+                names.join(", "),
+                which.wallet
+            );
+            Ok(())
+        }
         Command::Init { setup } => {
             let mut code = [0; 16];
             getrandom::fill(&mut code)
@@ -272,7 +298,7 @@ async fn main() -> Result<()> {
                     .for_each(|o| o.delivered = false);
             }
             w.save()?;
-            let mut held = 0;
+            let mut held = Default::default();
             if !offline {
                 let mut post = connect(&cli.home, &cli.post, &w).await?;
                 let devtool = Devtool(w.session.devtool.clone());
@@ -295,7 +321,7 @@ async fn main() -> Result<()> {
         } => {
             let identity = home.identity()?;
             let w = open(&home, &identity, &which.wallet)?;
-            let policy = w.usable_policy_file()?;
+            let policy = w.address_policy_file()?;
             if !policy_backed_up {
                 bail!(
                     "store a copy of {} away from this machine first, then add --policy-backed-up. Without it, no address can be recovered, not even with the seed",
@@ -440,6 +466,8 @@ async fn set_up(
         );
     }
     let absolute = |p: PathBuf| std::path::absolute(&p).with_context(|| p.display().to_string());
+    let binary = absolute(setup.devtool)?;
+    let sha256 = pin_devtool(&binary)?;
     let session = Session::new(
         Terms {
             name: setup.which.wallet,
@@ -452,13 +480,16 @@ async fn set_up(
         },
         me,
         DevtoolConfig {
-            binary: absolute(setup.devtool)?,
+            binary,
+            sha256,
             wallet: absolute(setup.devtool_wallet)?,
             identity: absolute(setup.devtool_identity)?,
             server: setup.server,
+            no_tor: setup.no_tor,
         },
     )?;
     home.create_session(&session)?;
+    home.joined(&session.terms.name)?;
     if initiating {
         println!("Join code: {}", session.terms.code);
         eprintln!(
@@ -475,7 +506,7 @@ async fn set_up(
     w.round(&mut channel, &devtool).await?;
     if !setup.no_wait {
         wait_until_ready(&mut w, &mut channel, &setup.wait).await?;
-        show(&w, 0)?;
+        show(&w, Default::default())?;
     }
     Ok(())
 }
@@ -492,6 +523,9 @@ async fn wait_until_ready(
     loop {
         if let Some(why) = w.session.refused() {
             bail!("SETUP REFUSED: {why}. Do not use this wallet. Talk to the other cosigners");
+        }
+        if let Some(who) = w.session.caught().first() {
+            bail!("{who} equivocated: it signed two messages that contradict each other. Do not use this wallet");
         }
         if let Some((who, why)) = w.session.peer_refusals().into_iter().next() {
             bail!("{who} refused this setup: {why}. Talk to the other cosigners and start again");
@@ -514,8 +548,8 @@ async fn wait_until_ready(
         }
         tokio::time::sleep(Duration::from_secs(wait.poll)).await;
         let Round { held, .. } = w.round(channel, &devtool).await?;
-        if held > 0 && phase == Phase::KeyBatches {
-            eprintln!("{held} messages are for another wallet setup. If a cosigner is missing, compare the name, threshold, number of keys, cosigners and join code with them.");
+        if held.kept > 0 && phase == Phase::KeyBatches {
+            eprintln!("{} messages are for another wallet setup. If a cosigner is missing, compare the name, threshold, number of keys, cosigners and join code with them.", held.kept);
         }
     }
 }
@@ -535,6 +569,16 @@ fn waiting_for(s: &Session, phase: Phase) -> String {
         Phase::Policy => "Waiting for the coordinator's policy".to_owned(),
         Phase::Acks => format!("Waiting for the acknowledgements of: {}", missing(|r| r.1)),
         Phase::Recording => "Recording the policy".to_owned(),
+        Phase::Ready => format!(
+            "Waiting for every cosigner to say it holds the same acknowledgements; Ready so far: {}",
+            s.terms
+                .roster
+                .iter()
+                .filter(|c| s.has_ready(&c.fingerprint()))
+                .map(|c| c.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Phase::Active => "The wallet is ready".to_owned(),
         Phase::Refused => "The setup was refused".to_owned(),
     }
@@ -555,10 +599,11 @@ fn report(s: &Session) -> serde_json::Value {
             serde_json::json!({
                 "name": c.name(), "fingerprint": who, "me": who == s.me,
                 "coordinator": who == s.terms.coordinator,
-                "key_batch": batch, "acknowledged": ack,
+                "key_batch": batch, "acknowledged": ack, "ready": s.has_ready(&who),
             })
         }).collect::<Vec<_>>(),
         "peer_refusals": s.peer_refusals(),
+        "caught": s.caught(),
         "proposals": s.proposals().iter().map(|p| serde_json::json!({
             "id": p.id, "from": s.name_of(&p.from), "created": p.created,
             "signed_by": s.copies(p.id).map(|c| s.name_of(&c.from)).collect::<Vec<_>>(),
@@ -572,7 +617,7 @@ fn report(s: &Session) -> serde_json::Value {
     })
 }
 
-fn show(w: &Wallet<'_>, held: usize) -> Result<()> {
+fn show(w: &Wallet<'_>, held: zunker_cosign::store::Held) -> Result<()> {
     let s = &w.session;
     println!(
         "Wallet {} ({}-of-{}, {:?})",
@@ -590,7 +635,7 @@ fn show(w: &Wallet<'_>, held: usize) -> Result<()> {
         let who = c.fingerprint();
         let (batch, ack) = s.received(&who);
         println!(
-            "  {:<32} {}  key batch {}  policy {}",
+            "  {:<32} {}  key batch {}  policy {}{}",
             c.name(),
             who.short(),
             if batch { "received" } else { "missing" },
@@ -599,10 +644,14 @@ fn show(w: &Wallet<'_>, held: usize) -> Result<()> {
             } else {
                 "not acknowledged"
             },
+            if s.has_ready(&who) { "  ready" } else { "" },
         );
     }
+    for who in s.caught() {
+        println!("CAUGHT: {who} equivocated: it signed two messages that contradict each other. No address of this wallet is shown.");
+    }
     for (who, why) in s.peer_refusals() {
-        println!("{who} refused this setup: {why}");
+        println!("{who} reports: {why}");
     }
     for p in s.proposals() {
         let signed: Vec<String> = s.copies(p.id).map(|c| s.name_of(&c.from)).collect();
@@ -625,8 +674,20 @@ fn show(w: &Wallet<'_>, held: usize) -> Result<()> {
         println!("Rejected messages:");
         s.rejections().iter().for_each(|r| println!("  {r}"));
     }
-    if held > 0 {
-        println!("{held} messages are for wallets that are not set up here.");
+    if held.kept > 0 {
+        println!("{} messages are held for other wallets.", held.kept);
+    }
+    if held.unknown > 0 {
+        println!(
+            "{} messages from senders this home does not know were deleted. To join a wallet later, list its cosigners with `expect` first.",
+            held.unknown
+        );
+    }
+    if held.over_quota > 0 {
+        println!(
+            "{} held messages over the limits were deleted.",
+            held.over_quota
+        );
     }
     Ok(())
 }

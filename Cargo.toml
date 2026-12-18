@@ -16,8 +16,8 @@ orchard = { version = "0.16", default-features = false, features = ["std"] }
 
 # Identity signatures: the composite ML-DSA-65 + Ed25519 of RFC 10073.
 # See SPEC.md section 3 for why these crates.
-ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "getrandom", "rand_core", "zeroize"] }
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "getrandom", "rand_core", "zeroize"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
 sha2 = "0.11"
 blake2b_simd = "1"
 getrandom = { version = "0.4", features = ["sys_rng"] }

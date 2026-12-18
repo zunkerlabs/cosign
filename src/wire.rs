@@ -83,9 +83,15 @@ macro_rules! id32 {
         pub struct $name(pub [u8; 32]);
 
         impl $name {
-            /// The first 4 bytes in hex, for display and file names. Never compare these.
+            /// The first 4 bytes in hex, for display only. Never compare
+            /// these, and never name files by them: 4 bytes can be ground.
             pub fn short(&self) -> String {
                 hex::encode(&self.0[..4])
+            }
+
+            /// The first 16 bytes in hex, for file names.
+            pub fn file_id(&self) -> String {
+                hex::encode(&self.0[..16])
             }
         }
 

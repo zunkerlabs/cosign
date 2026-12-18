@@ -3,7 +3,7 @@
 Reviewed at `eafac1e`. Scope: README, SPEC.md, DESIGN-NOTES.md and all of `src/`, plus the parts
 of devtool (PR #283 at `23870ea`), `ml-dsa` 0.1.3, `ed25519-dalek` 3.0.0 and Post that Cosign
 relies on. This is an adversarial code review, **not** the independent cryptographic review the
-README asks for. Nothing has been fixed yet.
+README asks for. The fixes are listed at the end, in "Status of the fixes".
 
 **Verdict.** No finding lets an outsider, the Mailbox Server or a single cosigner spend, forge a
 message or change the policy. One High finding lets a single cosigner leave the honest cosigners
@@ -304,3 +304,25 @@ wallet's life this grows without bound.
 3. M2.
 4. L1–L5 together, since they are small.
 5. The rest before mainnet.
+
+## Status of the fixes
+
+Fixed on branch `review-fixes`. The wire protocol is now version 2 (SPEC.md).
+
+| ID | Fix | Tests |
+|---|---|---|
+| H1 | A Ready round over all n acknowledgements, and signed refusals with evidence that name the cheater. Addresses need n identical Ready statements; a cosigner never refuses after its own Ready, so it keeps signing | `split_acknowledgements_never_show_an_address_and_name_the_cheater`, `equivocation_in_the_ready_round_is_caught_and_the_coins_stay_spendable`, `an_accusation_needs_real_evidence`, `honest_wallets_of_2_of_3_and_3_of_5_complete` |
+| M1 | devtool runs with `--connection tor`, and fails closed; `--no-tor` must be chosen at setup | e2e (regtest server on localhost) |
+| M2 | Held frames only from known or `expect`ed cosigners, signature checked, 64 per sender and 256 per session, oldest kept | `strangers_cannot_crowd_out_held_messages_of_expected_cosigners` |
+| M3 | Per-sender caps on proposals, copies, statuses, incomplete messages and bytes; a total cap; a cap on `session.json` | `a_cosigner_cannot_grow_the_state_past_its_limits` |
+| M4 | README "Security status" section | |
+| L1 | File names use 16-byte IDs | |
+| L2 | The name in a key batch must be the sender's card name | `a_key_batch_under_another_name_is_refused_and_names_its_sender` |
+| L3 | No local paths in errors; refusals carry a reason code, not text | `devtool_errors_show_file_names_not_paths` |
+| L4 | Status: only code 3, for this policy and a known proposal; the txid is shown as a claim | `a_status_must_name_a_proposal_of_this_policy` |
+| L5 | Refusals name the cosigner proven to have equivocated | `a_replaced_key_batch_is_refused_by_everyone` |
+| L6 | Secret copies are zeroized | |
+| L7 | devtool commit pinned, and the binary's SHA-256 checked before every run | `only_the_pinned_devtool_binary_runs` |
+| L8 | Not fixed: listed in DESIGN-NOTES.md, "Before Mainnet" | |
+| L9 | Delivered frames leave the outbox once the recipient confirmed them | `the_outbox_keeps_only_frames_not_yet_confirmed` |
+| I3 | `ml-dsa` and `ed25519-dalek` pinned exactly | `nist_acvp_ml_dsa_65_vectors` (NIST ACVP keyGen and sigVer) |

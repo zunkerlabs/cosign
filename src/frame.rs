@@ -11,9 +11,9 @@ use crate::wire::{hash, Reader};
 /// `ZCSG`.
 const MAGIC: [u8; 4] = *b"ZCSG";
 /// The protocol version.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// The signature context of a frame.
-const CONTEXT: &[u8] = b"zunker-cosign/v1/frame";
+const CONTEXT: &[u8] = b"zunker-cosign/v2/frame";
 
 /// The length of the fixed fields.
 const HEADER_LEN: usize = 4 + 1 + 1 + 1 + 4 * 32 + 8 + 8 + 2 + 2 + 4 + 32;
@@ -21,9 +21,10 @@ const HEADER_LEN: usize = 4 + 1 + 1 + 1 + 4 * 32 + 8 + 8 + 2 + 2 + 4 + 32;
 const MAX_FRAME: usize = 262_144 - 44;
 /// Payload bytes in every frame of a message but the last.
 pub const CHUNK_LEN: usize = MAX_FRAME - HEADER_LEN - SIGNATURE_LEN;
-/// The largest message payload. A transaction over 320000 bytes is not relayed,
-/// so every useful PCZT is far smaller.
-pub const MAX_PAYLOAD: usize = 4 * 1024 * 1024;
+/// The largest message payload. A transaction over 100000 bytes is not
+/// relayed, so every useful PCZT is far smaller; a Ready statement of 20
+/// cosigners has about 81000 bytes.
+pub const MAX_PAYLOAD: usize = 1024 * 1024;
 
 /// The network of the threshold wallet. There is no value for Mainnet.
 #[derive(

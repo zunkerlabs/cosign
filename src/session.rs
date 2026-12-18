@@ -1,6 +1,6 @@
 //! One threshold wallet's state on the channel: who the cosigners are, what
-//! arrived from each, and whether the policy may be used. SPEC.md sections 4,
-//! 7 and 8.
+//! arrived from each, what each signed, and whether the policy may be used.
+//! SPEC.md sections 4, 7 and 8.
 //!
 //! Nothing here reads a clock, a file or the network, so every rule can be
 //! tested directly.
@@ -9,14 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::composite::OsRandomFailed;
-use crate::frame::{payload_hash, seal, Envelope, Frame, Network, SealError};
+use crate::channel::PAYLOAD_TYPE;
+use crate::composite::{OsRandomFailed, SIGNATURE_LEN};
+use crate::frame::{payload_hash, seal, Envelope, Frame, Network, SealError, MAX_PAYLOAD};
 use crate::identity::{valid_name, Card, Fingerprint, Identity};
 use crate::message::{
-    decode_signed_copy, encode_signed_copy, BatchDigest, Kind, PolicyAck, ProposalId, Status,
-    StatusCode,
+    decode_signed_copy, encode_signed_copy, BatchDigest, Evidence, Kind, PolicyAck, ProposalId,
+    Ready, Refuse, RefuseReason, Status, MAX_EVIDENCE, MAX_TEXT,
 };
-use crate::multisig::DevtoolConfig;
+use crate::multisig::{DevtoolConfig, DEVTOOL_COMMIT};
 use crate::wire::{hash, hex_bytes, id32};
 
 id32! {
@@ -44,12 +45,32 @@ impl PolicyId {
 const COSIGNERS: std::ops::RangeInclusive<usize> = 2..=20;
 /// The most keys devtool puts in a batch.
 const MAX_KEYS: u32 = 100;
-/// The largest key batch or policy that is stored, well above devtool's largest.
-const MAX_SETUP_BYTES: usize = 128 * 1024;
+/// The largest key batch or policy, well above devtool's largest. It is below
+/// one chunk, so that each of these messages is one frame, which can be shown
+/// to others as evidence.
+pub const MAX_SETUP_BYTES: usize = 128 * 1024;
+/// The largest PCZT in a proposal or a signed copy. A transaction over 100000
+/// bytes is not relayed; a PCZT of one is a few times larger.
+pub const MAX_PCZT: usize = 512 * 1024;
 /// Incomplete messages held per sender.
-const MAX_PARTIAL: usize = 8;
-/// Proposals, and signed copies, held per sender.
-const MAX_SPENDS: usize = 256;
+pub const MAX_PARTIAL: usize = 4;
+/// Proposals held per sender.
+pub const MAX_PROPOSALS: usize = 16;
+/// Signed copies held per sender.
+pub const MAX_COPIES: usize = 64;
+/// Status messages held per sender.
+pub const MAX_STATUSES: usize = 64;
+/// Bytes of proposals, signed copies and incomplete messages held per sender.
+pub const MAX_SENDER_BYTES: usize = 4 * 1024 * 1024;
+/// Bytes of proposals, signed copies, incomplete messages and outgoing frames
+/// held per wallet. `session.json` stores them as hex, so it stays below
+/// about twice this, and [`crate::store::MAX_SESSION_JSON`].
+pub const MAX_STORED_BYTES: usize = 32 * 1024 * 1024;
+/// Sequence numbers held above the highest number below which every message
+/// arrived.
+const MAX_SEEN_AHEAD: usize = 4096;
+/// Refusals kept per cosigner.
+const MAX_PEER_REFUSALS: usize = 8;
 /// Rejections kept for `status`.
 const MAX_REJECTIONS: usize = 100;
 
@@ -132,19 +153,24 @@ impl Terms {
         Ok(self)
     }
 
-    /// The session ID.
+    /// The session ID. It also covers the Post payload type and the pinned
+    /// devtool commit, so that incompatible builds are in different sessions
+    /// from the start.
     pub fn id(&self) -> SessionId {
         let name = self.name.as_bytes();
         let len = |n: usize| u8::try_from(n).expect("checked: at most 32");
         let code = hex::decode(&self.code).expect("checked: hexadecimal");
+        let devtool = hex::decode(DEVTOOL_COMMIT).expect("a constant commit ID");
         let fingerprints: Vec<u8> = self.roster.iter().flat_map(|c| c.fingerprint().0).collect();
         SessionId(hash(
-            b"ZCosignSession_1",
+            b"ZCosignSession_2",
             &[
                 &[self.network.to_byte(), len(name.len())],
                 name,
                 &[self.required, len(self.roster.len())],
                 &self.keys.to_le_bytes(),
+                &PAYLOAD_TYPE.to_le_bytes(),
+                &devtool,
                 &fingerprints,
                 &self.coordinator.0,
                 &code,
@@ -157,13 +183,23 @@ impl Terms {
         self.roster.iter().find(|c| c.fingerprint() == *who)
     }
 
+    /// The fingerprints, in roster order.
+    pub fn fingerprints(&self) -> Vec<Fingerprint> {
+        self.roster.iter().map(Card::fingerprint).collect()
+    }
+
+    fn index(&self, who: &Fingerprint) -> Option<usize> {
+        self.roster.iter().position(|c| c.fingerprint() == *who)
+    }
+
     fn name_of(&self, who: &Fingerprint) -> String {
         self.card(who)
             .map_or_else(|| who.short(), |c| c.name().to_owned())
     }
 }
 
-/// Why a frame was not accepted. None of these changes what is already stored.
+/// Why a frame was not accepted. Except for evidence of equivocation, none of
+/// these changes what is already stored.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Reject {
     /// Not a frame of this version, or not canonical.
@@ -202,10 +238,13 @@ pub enum Reject {
     /// The sender replaced something that cannot be replaced.
     #[error("{0} sent a second, different {1:?}")]
     Conflict(String, Kind),
+    /// The message, with what is stored, proves that someone equivocated.
+    #[error("{0} sent a second, different {1:?}: equivocation")]
+    Equivocation(String, Kind),
     /// A limit on stored messages was reached.
-    #[error("too many messages of {0} are stored")]
-    TooMany(String),
-    /// This wallet refused the setup; it takes no more messages.
+    #[error("rejected a message of {0}: {1}")]
+    Full(String, String),
+    /// This wallet refused the setup; it takes no more messages but refusals.
     #[error("this setup was refused")]
     SetupRefused,
 }
@@ -225,9 +264,21 @@ pub enum NotUsable {
     /// An acknowledgement that does not match: the state file was changed.
     #[error("the stored acknowledgement of {0} does not match the policy")]
     BadAck(String),
-    /// devtool has not recorded the policy.
+    /// devtool has not recorded the policy, or this cosigner has not said Ready.
     #[error("the policy is acknowledged by all, but devtool has not recorded it yet")]
     NotRecorded,
+    /// Ready statements are missing or differ.
+    #[error("not every cosigner has said that it holds the same acknowledgements; waiting for: {}", .0.join(", "))]
+    NotReady(Vec<String>),
+    /// A cosigner was caught equivocating: no new address is shown.
+    #[error("{0} equivocated, so no address of this wallet is shown. Coins already in it can still be spent")]
+    Equivocated(String),
+    /// A cosigner refused: no new address is shown.
+    #[error("{0} refused this wallet, so no address of it is shown. Talk to the other cosigners")]
+    PeerRefused(String),
+    /// The wallet holds as many messages as it may.
+    #[error("this wallet stores the most messages it may ({0}); remove old proposals")]
+    Full(String),
 }
 
 /// Where the setup is.
@@ -242,6 +293,8 @@ pub enum Phase {
     Acks,
     /// Every acknowledgement is here; devtool has to record the policy.
     Recording,
+    /// Waiting for the Ready statements of the others.
+    Ready,
     /// The policy is usable.
     Active,
     /// Refused for good.
@@ -268,7 +321,10 @@ struct Partial {
 struct Peer {
     /// Messages sent to this cosigner.
     sent: u64,
-    /// Complete messages from it: sequence number to payload hash.
+    /// Every message numbered up to this one arrived.
+    #[serde(default)]
+    floor: u64,
+    /// Complete messages from it above `floor`: sequence number to payload hash.
     seen: BTreeMap<u64, Blob>,
     partial: BTreeMap<u64, Partial>,
 }
@@ -282,6 +338,12 @@ pub struct Outgoing {
     pub frame: Blob,
     /// Whether a Mailbox Server took it.
     pub delivered: bool,
+    /// What it carries.
+    #[serde(default)]
+    pub kind: Option<Kind>,
+    /// The proposal it is about, if any.
+    #[serde(default)]
+    pub proposal: Option<ProposalId>,
 }
 
 /// A PCZT that a cosigner proposed.
@@ -310,6 +372,36 @@ pub struct SignedCopy {
     policy: PolicyId,
 }
 
+/// Why this cosigner refused the setup.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Refusal {
+    /// The reason that goes to the others.
+    pub reason: RefuseReason,
+    /// The cosigner it names.
+    pub accused: Option<Fingerprint>,
+    /// Details for this user only; never sent.
+    pub detail: String,
+    evidence: Vec<Evidence>,
+    announced: bool,
+}
+
+/// A cosigner caught equivocating, with the two messages that show it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Caught {
+    evidence: Vec<Evidence>,
+    announced: bool,
+}
+
+/// Signed statements of each cosigner, as far as they can contradict one
+/// another: what it acknowledged, and the setup frames it sent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Pool {
+    /// Distinct acknowledgement statements, at most two per signer.
+    acks: BTreeMap<Fingerprint, Vec<PolicyAck>>,
+    /// Single-frame key batches and policies, at most two distinct per signer and kind.
+    frames: BTreeMap<Fingerprint, Vec<Blob>>,
+}
+
 /// The state of one wallet. It is saved as JSON.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
@@ -326,14 +418,56 @@ pub struct Session {
     policy: Option<Blob>,
     acks: BTreeMap<Fingerprint, PolicyAck>,
     recorded: bool,
-    refused: Option<String>,
+    #[serde(default)]
+    readys: BTreeMap<Fingerprint, Ready>,
+    refused: Option<Refusal>,
+    #[serde(default)]
+    pool: Pool,
+    #[serde(default)]
+    caught: BTreeMap<Fingerprint, Caught>,
+    #[serde(default)]
+    peer_refusals: BTreeMap<Fingerprint, Vec<(RefuseReason, Option<Fingerprint>)>>,
     peers: BTreeMap<Fingerprint, Peer>,
-    /// Every frame sent, so that it can be sent again.
+    /// Every frame sent and not yet confirmed, so that it can be sent again.
     pub outbox: Vec<Outgoing>,
     proposals: Vec<Proposal>,
     copies: Vec<SignedCopy>,
     statuses: BTreeMap<Fingerprint, Vec<Status>>,
     rejections: Vec<String>,
+}
+
+/// The key batch's name, if `bytes` is a devtool key batch (`ZPQM`, version 1,
+/// type 2) for `network`.
+fn batch_name(bytes: &[u8], network: Network) -> Option<&str> {
+    let rest = bytes.strip_prefix(b"ZPQM\x01\x02")?;
+    let (&net, rest) = rest.split_first()?;
+    // A name is a CompactSize length, one byte below 0xFD, and 1 to 32 bytes.
+    let (&len, rest) = rest.split_first()?;
+    let len = usize::from(len);
+    if net != network.to_byte() || !(1..=32).contains(&len) {
+        return None;
+    }
+    std::str::from_utf8(rest.get(..len)?).ok()
+}
+
+/// The largest payload of a message of `kind` in a wallet of `n` cosigners.
+fn max_total(kind: Kind, n: usize) -> usize {
+    let ack = 32 + 32 * n + SIGNATURE_LEN;
+    match kind {
+        Kind::KeyBatch | Kind::PolicyProposal => MAX_SETUP_BYTES,
+        Kind::PolicyAck => ack,
+        Kind::Ready => 32 + n * ack + SIGNATURE_LEN,
+        Kind::PcztProposal => MAX_PCZT,
+        Kind::SignedCopy => 32 + MAX_PCZT,
+        Kind::Status => 65 + MAX_TEXT,
+        Kind::Refuse => MAX_PAYLOAD,
+    }
+}
+
+/// The payload of a whole single-frame message.
+fn single(frame: &Frame<'_>) -> Option<Vec<u8>> {
+    (frame.header.count == 1 && payload_hash(frame.chunk) == frame.header.payload_hash)
+        .then(|| frame.chunk.to_vec())
 }
 
 impl Session {
@@ -344,9 +478,8 @@ impl Session {
             return Err(TermsError::Coordinator);
         }
         let peers = terms
-            .roster
-            .iter()
-            .map(Card::fingerprint)
+            .fingerprints()
+            .into_iter()
             .filter(|f| *f != me)
             .map(|f| (f, Peer::default()))
             .collect();
@@ -360,7 +493,11 @@ impl Session {
             policy: None,
             acks: BTreeMap::new(),
             recorded: false,
+            readys: BTreeMap::new(),
             refused: None,
+            pool: Pool::default(),
+            caught: BTreeMap::new(),
+            peer_refusals: BTreeMap::new(),
             peers,
             outbox: Vec::new(),
             proposals: Vec::new(),
@@ -428,14 +565,22 @@ impl Session {
         if h.recipient != self.me {
             return Err(Reject::NotForMe);
         }
-        if self.refused.is_some() {
+        // A refused setup still takes refusals: their evidence names cheaters.
+        if self.refused.is_some() && h.kind != Kind::Refuse {
             return Err(Reject::SetupRefused);
+        }
+        let total = usize::try_from(h.total).expect("at most MAX_PAYLOAD");
+        if total > max_total(h.kind, self.terms.roster.len()) {
+            return Err(Reject::BadBody(name, h.kind));
         }
 
         let peer = self
             .peers
-            .get_mut(&sender)
+            .get(&sender)
             .expect("every other member has an entry");
+        if h.seq <= peer.floor {
+            return Err(Reject::Replay(name, h.seq));
+        }
         if let Some(seen) = peer.seen.get(&h.seq) {
             return Err(if seen.0 == h.payload_hash {
                 Reject::Replay(name, h.seq)
@@ -443,9 +588,22 @@ impl Session {
                 Reject::ReusedSeq(name, h.seq)
             });
         }
-        if !peer.partial.contains_key(&h.seq) && peer.partial.len() >= MAX_PARTIAL {
-            return Err(Reject::TooMany(name));
+        if !peer.partial.contains_key(&h.seq) {
+            if peer.partial.len() >= MAX_PARTIAL {
+                return Err(Reject::Full(
+                    name,
+                    format!("{MAX_PARTIAL} incomplete messages are held"),
+                ));
+            }
+            if peer.seen.len() >= MAX_SEEN_AHEAD {
+                return Err(Reject::Full(
+                    name,
+                    "too many messages arrived out of order".into(),
+                ));
+            }
+            self.budget(&sender, &name, total)?;
         }
+        let peer = self.peers.get_mut(&sender).expect("checked");
         let fresh = Partial {
             created: h.created,
             kind: h.kind,
@@ -472,14 +630,73 @@ impl Session {
 
         let done = peer.partial.remove(&h.seq).expect("just filled");
         peer.seen.insert(h.seq, done.hash.clone());
+        while peer.seen.remove(&(peer.floor + 1)).is_some() {
+            peer.floor += 1;
+        }
         let payload: Vec<u8> = done.chunks.into_values().flat_map(|c| c.0).collect();
         if payload_hash(&payload)[..] != done.hash.0[..] {
             return Err(Reject::BadBody(name, done.kind));
         }
-        self.accept_message(sender, name, done.kind, done.policy, done.created, payload)?;
+        // A setup message is one frame, and that frame is evidence of what its
+        // sender said.
+        let raw = (done.count == 1).then(|| bytes.to_vec());
+        self.accept_message(
+            sender,
+            name,
+            done.kind,
+            done.policy,
+            done.created,
+            payload,
+            raw,
+        )?;
         Ok(Some(done.kind))
     }
 
+    /// Fails if `total` more bytes from `sender` would pass a storage limit.
+    fn budget(&self, sender: &Fingerprint, name: &str, total: usize) -> Result<(), Reject> {
+        if self.sender_bytes(sender) + total > MAX_SENDER_BYTES {
+            return Err(Reject::Full(
+                name.to_owned(),
+                format!("it already has {MAX_SENDER_BYTES} bytes of messages stored here"),
+            ));
+        }
+        if self.stored_bytes() + total > MAX_STORED_BYTES {
+            return Err(Reject::Full(
+                name.to_owned(),
+                format!("this wallet already stores {MAX_STORED_BYTES} bytes of messages"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bytes of proposals, signed copies and incomplete messages of `who`.
+    pub fn sender_bytes(&self, who: &Fingerprint) -> usize {
+        let proposals = self.proposals.iter().filter(|p| p.from == *who);
+        let copies = self.copies.iter().filter(|c| c.from == *who);
+        let partial = self.peers.get(who).map_or(0, |p| {
+            p.partial.values().map(|m| m.total as usize).sum::<usize>()
+        });
+        proposals.map(|p| p.pczt.0.len()).sum::<usize>()
+            + copies.map(|c| c.pczt.0.len()).sum::<usize>()
+            + partial
+    }
+
+    /// Bytes of everything this wallet stores that can grow: proposals, signed
+    /// copies, incomplete messages and outgoing frames.
+    pub fn stored_bytes(&self) -> usize {
+        let partial: usize = self
+            .peers
+            .values()
+            .flat_map(|p| p.partial.values())
+            .map(|m| m.total as usize)
+            .sum();
+        self.proposals.iter().map(|p| p.pczt.0.len()).sum::<usize>()
+            + self.copies.iter().map(|c| c.pczt.0.len()).sum::<usize>()
+            + self.outbox.iter().map(|o| o.frame.0.len()).sum::<usize>()
+            + partial
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn accept_message(
         &mut self,
         from: Fingerprint,
@@ -488,67 +705,139 @@ impl Session {
         policy: PolicyId,
         created: u64,
         payload: Vec<u8>,
+        raw: Option<Vec<u8>>,
     ) -> Result<(), Reject> {
         let bad = || Reject::BadBody(name.clone(), kind);
-        // A key batch exists before the policy does; every later message names it.
+        // A key batch exists before the policy does; most later messages name it.
         match kind {
             Kind::KeyBatch if policy != PolicyId::NONE => return Err(bad()),
-            Kind::KeyBatch | Kind::Status => {}
+            Kind::KeyBatch | Kind::Refuse => {}
             _ if policy == PolicyId::NONE => return Err(bad()),
             _ => {}
         }
+        let n = self.terms.roster.len();
         match kind {
             Kind::KeyBatch => {
-                if payload.len() > MAX_SETUP_BYTES || !self.is_batch(&payload) {
+                let raw = raw.ok_or_else(bad)?;
+                let card = self.terms.card(&from).ok_or_else(bad)?;
+                if batch_name(&payload, self.terms.network) != Some(card.name()) {
+                    self.refuse(
+                        RefuseReason::InvalidBatch,
+                        Some(from),
+                        vec![Evidence::Frame(raw)],
+                        String::new(),
+                    );
                     return Err(bad());
                 }
+                self.pool_frame(raw);
                 match self.batches.get(&from) {
                     None => {
                         self.batches.insert(from, Blob(payload));
                     }
-                    Some(_) => return Err(self.conflict(name, kind)),
+                    Some(old) if old.0 == payload => {}
+                    Some(_) => return Err(Reject::Equivocation(name, kind)),
                 }
             }
             Kind::PolicyProposal => {
                 if from != self.terms.coordinator {
                     return Err(Reject::NotCoordinator(name));
                 }
-                if payload.len() > MAX_SETUP_BYTES || PolicyId::of(&payload) != policy {
+                if PolicyId::of(&payload) != policy {
                     return Err(bad());
                 }
-                if self.proposed.is_some() {
-                    return Err(self.conflict(name, kind));
+                self.pool_frame(raw.ok_or_else(bad)?);
+                match &self.proposed {
+                    None => self.proposed = Some(Blob(payload)),
+                    Some(old) if old.0 == payload => {}
+                    Some(_) => return Err(Reject::Equivocation(name, kind)),
                 }
-                self.proposed = Some(Blob(payload));
             }
             Kind::PolicyAck => {
-                let ack = PolicyAck::decode(&payload, self.terms.roster.len()).ok_or_else(bad)?;
+                let ack = PolicyAck::decode(&payload, n).ok_or_else(bad)?;
                 let card = self.terms.card(&from).ok_or_else(bad)?;
                 if ack.policy != policy || !ack.verify(card, self.terms.id()) {
                     return Err(bad());
                 }
-                if self
-                    .acks
-                    .get(&from)
-                    .is_some_and(|old| (old.policy, &old.batches) != (ack.policy, &ack.batches))
-                {
-                    return Err(self.conflict(name, kind));
+                self.pool_ack(from, ack.clone());
+                match self.acks.get(&from) {
+                    Some(old) if !old.same_statement(&ack) => {
+                        return Err(Reject::Equivocation(name, kind))
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.acks.insert(from, ack);
+                        self.compare_acks();
+                    }
                 }
-                self.acks.insert(from, ack);
-                self.compare_acks();
+            }
+            Kind::Ready => {
+                let ready = Ready::decode(&payload, n).ok_or_else(bad)?;
+                let card = self.terms.card(&from).ok_or_else(bad)?;
+                if ready.policy != policy
+                    || !ready.verify(card, self.terms.id(), &self.terms.roster)
+                {
+                    return Err(bad());
+                }
+                for (who, ack) in self.terms.fingerprints().into_iter().zip(&ready.acks) {
+                    self.pool_ack(who, ack.clone());
+                }
+                if self.policy_id().is_some_and(|own| own != ready.policy) {
+                    return Err(Reject::OtherPolicy(name));
+                }
+                let transcript = |r: &Ready| {
+                    Ready::transcript(
+                        self.terms.id(),
+                        &self.terms.fingerprints(),
+                        r.policy,
+                        &r.acks,
+                    )
+                };
+                match self.readys.get(&from) {
+                    Some(old) if transcript(old) != transcript(&ready) => {
+                        return Err(Reject::Conflict(name, kind))
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.readys.insert(from, ready);
+                    }
+                }
+            }
+            Kind::Refuse => {
+                let refuse = Refuse::decode(&payload, n).ok_or_else(bad)?;
+                if refuse
+                    .accused
+                    .is_some_and(|a| self.terms.card(&a).is_none())
+                    || !refuse.evidence.iter().all(|e| self.check_evidence(e))
+                {
+                    return Err(bad());
+                }
+                for item in refuse.evidence {
+                    self.absorb(item);
+                }
+                let list = self.peer_refusals.entry(from).or_default();
+                let entry = (refuse.reason, refuse.accused);
+                if !list.contains(&entry) && list.len() < MAX_PEER_REFUSALS {
+                    list.push(entry);
+                }
             }
             Kind::PcztProposal => {
                 self.same_policy(policy, &name)?;
-                if self.proposals.iter().filter(|p| p.from == from).count() >= MAX_SPENDS {
-                    return Err(Reject::TooMany(name));
+                if self.proposals.iter().filter(|p| p.from == from).count() >= MAX_PROPOSALS {
+                    return Err(Reject::Full(
+                        name,
+                        format!("it has {MAX_PROPOSALS} proposals stored here"),
+                    ));
                 }
                 self.add_proposal(from, created, policy, payload);
             }
             Kind::SignedCopy => {
                 self.same_policy(policy, &name)?;
                 let (proposal, pczt) = decode_signed_copy(&payload).ok_or_else(bad)?;
-                if self.copies.iter().filter(|c| c.from == from).count() >= MAX_SPENDS {
-                    return Err(Reject::TooMany(name));
+                if self.copies.iter().filter(|c| c.from == from).count() >= MAX_COPIES {
+                    return Err(Reject::Full(
+                        name,
+                        format!("it has {MAX_COPIES} signed copies stored here"),
+                    ));
                 }
                 if self.copy_of(proposal, &from).is_some() {
                     return Err(Reject::Conflict(name, kind));
@@ -561,23 +850,25 @@ impl Session {
                 });
             }
             Kind::Status => {
+                // A status needs the policy and names a proposal of it.
+                if self.policy_id() != Some(policy) {
+                    return Err(Reject::OtherPolicy(name));
+                }
                 let status = Status::decode(&payload).ok_or_else(bad)?;
+                if self.proposal(status.proposal).is_none() {
+                    return Err(bad());
+                }
                 let list = self.statuses.entry(from).or_default();
-                if list.len() >= MAX_SPENDS {
-                    return Err(Reject::TooMany(name));
+                if list.len() >= MAX_STATUSES {
+                    return Err(Reject::Full(
+                        name,
+                        format!("it has {MAX_STATUSES} status messages stored here"),
+                    ));
                 }
                 list.push(status);
             }
         }
         Ok(())
-    }
-
-    /// The parts of a key batch that this crate understands: devtool's magic,
-    /// version, message type and the wallet's network.
-    fn is_batch(&self, bytes: &[u8]) -> bool {
-        bytes.len() > 7
-            && bytes.starts_with(b"ZPQM\x01")
-            && bytes[6] == self.terms.network.to_byte()
     }
 
     /// A message bound to another policy is refused. Before this cosigner has a
@@ -590,32 +881,208 @@ impl Session {
         }
     }
 
-    /// During the setup, two versions of the same thing end it. Once the policy
-    /// is recorded the second version is only rejected: every cosigner signed
-    /// the first one, and no single cosigner may block the others' funds.
-    fn conflict(&mut self, name: String, kind: Kind) -> Reject {
-        let reject = Reject::Conflict(name, kind);
-        if !self.recorded {
-            self.refuse(reject.to_string());
+    // ---- Evidence --------------------------------------------------------
+
+    /// Whether a piece of evidence is what it claims: signed by a cosigner of
+    /// this session. It need not be addressed to this cosigner.
+    fn check_evidence(&self, item: &Evidence) -> bool {
+        let session = self.terms.id();
+        match item {
+            Evidence::Ack(who, ack) => self.terms.card(who).is_some_and(|c| {
+                ack.batches.len() == self.terms.roster.len() && ack.verify(c, session)
+            }),
+            Evidence::Ready(who, ready) => self
+                .terms
+                .card(who)
+                .is_some_and(|c| ready.verify(c, session, &self.terms.roster)),
+            Evidence::Frame(raw) => Frame::parse(raw).is_some_and(|f| {
+                matches!(f.header.kind, Kind::KeyBatch | Kind::PolicyProposal)
+                    && f.header.network == self.terms.network
+                    && f.header.session == session
+                    && single(&f).is_some()
+                    && self
+                        .terms
+                        .card(&f.header.sender)
+                        .is_some_and(|c| f.verify(c))
+            }),
         }
-        reject
+    }
+
+    /// Adds checked evidence to what this cosigner knows.
+    fn absorb(&mut self, item: Evidence) {
+        match item {
+            Evidence::Ack(who, ack) => self.pool_ack(who, ack),
+            Evidence::Ready(_, ready) => {
+                for (who, ack) in self.terms.fingerprints().into_iter().zip(ready.acks) {
+                    self.pool_ack(who, ack);
+                }
+            }
+            Evidence::Frame(raw) => self.pool_frame(raw),
+        }
+    }
+
+    /// Keeps a verified acknowledgement of `who` if it states something new.
+    fn pool_ack(&mut self, who: Fingerprint, ack: PolicyAck) {
+        let list = self.pool.acks.entry(who).or_default();
+        if list.len() < 2 && !list.iter().any(|a| a.same_statement(&ack)) {
+            list.push(ack);
+            self.detect(who);
+        }
+    }
+
+    /// Keeps a verified single setup frame if it says something new.
+    fn pool_frame(&mut self, raw: Vec<u8>) {
+        let Some(frame) = Frame::parse(&raw) else {
+            return;
+        };
+        let (who, kind, digest) = (
+            frame.header.sender,
+            frame.header.kind,
+            frame.header.payload_hash,
+        );
+        let list = self.pool.frames.entry(who).or_default();
+        let known: Vec<(Kind, [u8; 32])> = list
+            .iter()
+            .filter_map(|b| Frame::parse(&b.0).map(|f| (f.header.kind, f.header.payload_hash)))
+            .collect();
+        let of_kind = known.iter().filter(|(k, _)| *k == kind).count();
+        if of_kind < 2 && !known.contains(&(kind, digest)) {
+            list.push(Blob(raw));
+            self.detect(who);
+        }
+    }
+
+    /// Two signed statements of `who` that cannot both be honest, if known.
+    fn proof(&self, who: &Fingerprint) -> Option<Vec<Evidence>> {
+        let acks = self.pool.acks.get(who).map_or(&[][..], |v| &v[..]);
+        if let [a, b, ..] = acks {
+            if !a.same_statement(b) {
+                return Some(vec![
+                    Evidence::Ack(*who, a.clone()),
+                    Evidence::Ack(*who, b.clone()),
+                ]);
+            }
+        }
+        let frames: Vec<(&Blob, Kind, Vec<u8>)> = self
+            .pool
+            .frames
+            .get(who)
+            .into_iter()
+            .flatten()
+            .filter_map(|b| {
+                let f = Frame::parse(&b.0)?;
+                Some((b, f.header.kind, single(&f)?))
+            })
+            .collect();
+        for (i, (a, kind_a, payload_a)) in frames.iter().enumerate() {
+            for (b, kind_b, payload_b) in &frames[i + 1..] {
+                if kind_a == kind_b && payload_a != payload_b {
+                    return Some(vec![
+                        Evidence::Frame(a.0.clone()),
+                        Evidence::Frame(b.0.clone()),
+                    ]);
+                }
+            }
+        }
+        let index = self.terms.index(who)?;
+        for (blob, kind, payload) in &frames {
+            for ack in acks {
+                let contradicts = match kind {
+                    Kind::KeyBatch => ack.batches.get(index) != Some(&BatchDigest::of(payload)),
+                    Kind::PolicyProposal => ack.policy != PolicyId::of(payload),
+                    _ => false,
+                };
+                if contradicts {
+                    return Some(vec![
+                        Evidence::Frame(blob.0.clone()),
+                        Evidence::Ack(*who, ack.clone()),
+                    ]);
+                }
+            }
+        }
+        None
+    }
+
+    /// Records `who` as caught if its statements contradict each other. Before
+    /// this cosigner said Ready, that ends the setup.
+    fn detect(&mut self, who: Fingerprint) {
+        if self.caught.contains_key(&who) {
+            return;
+        }
+        if let Some(evidence) = self.proof(&who) {
+            self.caught.insert(
+                who,
+                Caught {
+                    evidence: evidence.clone(),
+                    announced: false,
+                },
+            );
+            self.refuse(
+                RefuseReason::Equivocation,
+                Some(who),
+                evidence,
+                String::new(),
+            );
+        }
+    }
+
+    /// The cosigners caught equivocating, by name.
+    pub fn caught(&self) -> Vec<String> {
+        self.caught.keys().map(|w| self.name_of(w)).collect()
     }
 
     // ---- The policy ------------------------------------------------------
 
-    /// Refuses this setup for good. The first reason stays.
-    pub fn refuse(&mut self, why: String) {
-        self.refused.get_or_insert(why);
+    /// Refuses this setup for good. The first reason stays. Once this
+    /// cosigner said Ready it never refuses: every cosigner may then rely on
+    /// its signature, and one cheater must not lock the funds.
+    pub fn refuse(
+        &mut self,
+        reason: RefuseReason,
+        accused: Option<Fingerprint>,
+        mut evidence: Vec<Evidence>,
+        detail: String,
+    ) {
+        if self.refused.is_some() || self.said_ready() {
+            return;
+        }
+        evidence.truncate(MAX_EVIDENCE);
+        // Keep the evidence within one message.
+        while Refuse::too_large(reason, accused, &evidence) {
+            evidence.pop();
+        }
+        self.refused = Some(Refusal {
+            reason,
+            accused,
+            detail,
+            evidence,
+            announced: false,
+        });
     }
 
-    /// Why the setup was refused.
-    pub fn refused(&self) -> Option<&str> {
-        self.refused.as_deref()
+    /// Why the setup was refused, in words.
+    pub fn refused(&self) -> Option<String> {
+        self.refused.as_ref().map(|r| {
+            let accused = r.accused.map(|a| self.name_of(&a)).unwrap_or_default();
+            let mut text = r.reason.describe(&accused);
+            if !r.detail.is_empty() {
+                text = format!("{text} ({})", r.detail);
+            }
+            text
+        })
+    }
+
+    /// The refusal, if any.
+    pub fn refusal(&self) -> Option<&Refusal> {
+        self.refused.as_ref()
     }
 
     /// Stores the key batch that this cosigner's own devtool made.
     pub fn set_own_batch(&mut self, batch: Vec<u8>) -> bool {
-        if self.own_batch.is_some() || !self.is_batch(&batch) {
+        let own_name = self.terms.card(&self.me).map(|c| c.name().to_owned());
+        if self.own_batch.is_some()
+            || batch_name(&batch, self.terms.network).map(str::to_owned) != own_name
+        {
             return false;
         }
         self.own_batch = Some(BatchDigest::of(&batch));
@@ -631,9 +1098,8 @@ impl Session {
     /// Every cosigner's key batch in roster order, once all are here.
     pub fn all_batches(&self) -> Option<Vec<(Fingerprint, &[u8])>> {
         self.terms
-            .roster
-            .iter()
-            .map(Card::fingerprint)
+            .fingerprints()
+            .into_iter()
             .map(|f| self.batches.get(&f).map(|b| (f, &b.0[..])))
             .collect()
     }
@@ -658,6 +1124,34 @@ impl Session {
         self.policy().map(PolicyId::of)
     }
 
+    /// The coordinator's policy frame, as evidence.
+    fn proposal_frame(&self) -> Option<Evidence> {
+        let frames = self.pool.frames.get(&self.terms.coordinator)?;
+        let wanted = payload_hash(self.proposed()?);
+        frames
+            .iter()
+            .find(|b| {
+                Frame::parse(&b.0).is_some_and(|f| {
+                    f.header.kind == Kind::PolicyProposal && f.header.payload_hash == wanted
+                })
+            })
+            .map(|b| Evidence::Frame(b.0.clone()))
+    }
+
+    /// The key batch frame that `who` sent here, as evidence.
+    fn batch_frame(&self, who: &Fingerprint) -> Option<Evidence> {
+        let wanted = payload_hash(&self.batches.get(who)?.0);
+        let frames = self.pool.frames.get(who)?;
+        frames
+            .iter()
+            .find(|b| {
+                Frame::parse(&b.0).is_some_and(|f| {
+                    f.header.kind == Kind::KeyBatch && f.header.payload_hash == wanted
+                })
+            })
+            .map(|b| Evidence::Frame(b.0.clone()))
+    }
+
     /// Takes `rebuilt`, the policy that this cosigner's own devtool made from
     /// the key batches that each cosigner sent it. The coordinator's policy
     /// must be the same bytes; otherwise the setup is refused for good. The
@@ -671,9 +1165,8 @@ impl Session {
             None => self.is_coordinator(),
         };
         if !matches {
-            self.refuse(
-                "the coordinator's policy is not the policy of the key batches that the cosigners sent and the agreed threshold".into(),
-            );
+            let evidence = self.proposal_frame().into_iter().collect();
+            self.refuse(RefuseReason::PolicyMismatch, None, evidence, String::new());
             return false;
         }
         let id = PolicyId::of(&rebuilt);
@@ -688,6 +1181,7 @@ impl Session {
         }
         self.proposals.retain(|p| p.policy == id);
         self.copies.retain(|c| c.policy == id);
+        self.readys.retain(|_, r| r.policy == id);
         self.compare_acks();
         self.refused.is_none()
     }
@@ -701,6 +1195,7 @@ impl Session {
         };
         let ack = PolicyAck::sign(who, self.terms.id(), id, digests)?;
         self.acks.insert(self.me, ack.clone());
+        self.pool_ack(self.me, ack.clone());
         Ok(Some(ack))
     }
 
@@ -710,21 +1205,46 @@ impl Session {
     }
 
     /// Refuses the setup if any acknowledgement is for something else than the
-    /// verified policy and the key batches it was made from.
+    /// verified policy and the key batches it was made from. The evidence is
+    /// that acknowledgement, and the batches it disputes as they came here.
     fn compare_acks(&mut self) {
         let (Some(id), Some(digests)) = (self.policy_id(), self.digests()) else {
             return;
         };
-        let differs = self
+        let Some((who, ack)) = self
             .acks
             .iter()
             .find(|(_, ack)| ack.policy != id || ack.batches != digests)
-            .map(|(who, _)| self.name_of(who));
-        if let Some(name) = differs {
-            self.refuse(format!(
-                "{name} acknowledged a different policy: the coordinator did not send every cosigner the same one"
-            ));
+            .map(|(w, a)| (*w, a.clone()))
+        else {
+            return;
+        };
+        let mut evidence = vec![Evidence::Ack(who, ack.clone())];
+        if let Some(own) = self.acks.get(&self.me) {
+            evidence.push(Evidence::Ack(self.me, own.clone()));
         }
+        for (owner, (theirs, ours)) in self
+            .terms
+            .fingerprints()
+            .iter()
+            .zip(ack.batches.iter().zip(&digests))
+        {
+            if theirs != ours {
+                evidence.extend(self.batch_frame(owner));
+                if let Some(a) = self.acks.get(owner).filter(|_| *owner != self.me) {
+                    evidence.push(Evidence::Ack(*owner, a.clone()));
+                }
+            }
+        }
+        if ack.policy != id {
+            evidence.extend(self.proposal_frame());
+        }
+        self.refuse(
+            RefuseReason::AckMismatch,
+            Some(who),
+            evidence,
+            String::new(),
+        );
     }
 
     /// Marks the policy as recorded by devtool.
@@ -732,11 +1252,21 @@ impl Session {
         self.recorded = true;
     }
 
+    /// Whether devtool recorded the policy.
+    pub fn is_recorded(&self) -> bool {
+        self.recorded
+    }
+
+    /// Whether this cosigner sent its Ready statement.
+    pub fn said_ready(&self) -> bool {
+        self.readys.contains_key(&self.me)
+    }
+
     /// The policy, only if all n cosigners acknowledged it. Every signature is
     /// checked again, so that this does not rest on earlier steps.
     pub fn acknowledged_policy(&self) -> Result<(&[u8], PolicyId), NotUsable> {
-        if let Some(why) = &self.refused {
-            return Err(NotUsable::Refused(why.clone()));
+        if let Some(why) = self.refused() {
+            return Err(NotUsable::Refused(why));
         }
         let (Some(policy), Some(digests)) = (self.policy(), self.digests()) else {
             return Err(NotUsable::NoPolicy);
@@ -768,12 +1298,71 @@ impl Session {
         Ok((policy, id))
     }
 
-    /// The policy, only if it may be used: to show an address, propose, sign or
-    /// finalize. Every such command goes through here.
-    pub fn usable_policy(&self) -> Result<(&[u8], PolicyId), NotUsable> {
+    /// Signs this cosigner's Ready statement, once devtool recorded the policy:
+    /// that it holds these n acknowledgements. From then on it never refuses.
+    pub fn make_ready(&mut self, who: &Identity) -> Result<Option<Ready>, OsRandomFailed> {
+        if !self.recorded || self.said_ready() {
+            return Ok(None);
+        }
+        let Ok((_, id)) = self.acknowledged_policy() else {
+            return Ok(None);
+        };
+        let acks = self
+            .terms
+            .fingerprints()
+            .iter()
+            .map(|f| self.acks[f].clone())
+            .collect();
+        let ready = Ready::sign(who, self.terms.id(), &self.terms.fingerprints(), id, acks)?;
+        self.readys.insert(self.me, ready.clone());
+        Ok(Some(ready))
+    }
+
+    /// The policy, if this cosigner may sign with it and finalize: all n
+    /// acknowledged, devtool recorded it, and this cosigner said Ready. A
+    /// cheater caught later changes nothing here, so that coins in the wallet
+    /// can always leave it.
+    pub fn signing_policy(&self) -> Result<(&[u8], PolicyId), NotUsable> {
         let usable = self.acknowledged_policy()?;
-        if !self.recorded {
+        if !self.recorded || !self.said_ready() {
             return Err(NotUsable::NotRecorded);
+        }
+        Ok(usable)
+    }
+
+    /// The policy, only if every cosigner said Ready over the same
+    /// acknowledgements as this one: to propose. Every other command that
+    /// needs the policy goes through here or [`Session::signing_policy`].
+    pub fn usable_policy(&self) -> Result<(&[u8], PolicyId), NotUsable> {
+        let (policy, id) = self.signing_policy()?;
+        let roster = self.terms.fingerprints();
+        let own = &self.readys[&self.me];
+        let transcript = |r: &Ready| Ready::transcript(self.terms.id(), &roster, r.policy, &r.acks);
+        let expected = transcript(own);
+        let waiting: Vec<String> = roster
+            .iter()
+            .filter(|f| {
+                self.readys
+                    .get(f)
+                    .is_none_or(|r| r.policy != id || transcript(r) != expected)
+            })
+            .map(|f| self.name_of(f))
+            .collect();
+        if !waiting.is_empty() {
+            return Err(NotUsable::NotReady(waiting));
+        }
+        Ok((policy, id))
+    }
+
+    /// The policy, only if an address of it may be shown: every cosigner said
+    /// Ready, no cosigner was caught equivocating, and none refused.
+    pub fn address_policy(&self) -> Result<(&[u8], PolicyId), NotUsable> {
+        let usable = self.usable_policy()?;
+        if let Some(who) = self.caught.keys().next() {
+            return Err(NotUsable::Equivocated(self.name_of(who)));
+        }
+        if let Some(who) = self.peer_refusals.keys().next() {
+            return Err(NotUsable::PeerRefused(self.name_of(who)));
         }
         Ok(usable)
     }
@@ -784,9 +1373,10 @@ impl Session {
             Ok(_) => Phase::Active,
             Err(NotUsable::Refused(_)) => Phase::Refused,
             Err(NotUsable::NotRecorded) => Phase::Recording,
+            Err(NotUsable::NotReady(_)) => Phase::Ready,
             Err(NotUsable::MissingAcks(_) | NotUsable::BadAck(_)) => Phase::Acks,
             Err(NotUsable::NoPolicy) if self.all_batches().is_some() => Phase::Policy,
-            Err(NotUsable::NoPolicy) => Phase::KeyBatches,
+            Err(_) => Phase::KeyBatches,
         }
     }
 
@@ -812,6 +1402,13 @@ impl Session {
         id
     }
 
+    fn own_room(&self, bytes: usize) -> Result<(), NotUsable> {
+        if bytes > MAX_PCZT || self.stored_bytes() + bytes * self.peers.len() > MAX_STORED_BYTES {
+            return Err(NotUsable::Full(format!("{MAX_STORED_BYTES} bytes")));
+        }
+        Ok(())
+    }
+
     /// Stores this cosigner's own proposal.
     pub fn add_own_proposal(
         &mut self,
@@ -819,12 +1416,14 @@ impl Session {
         pczt: Vec<u8>,
     ) -> Result<ProposalId, NotUsable> {
         let (_, policy) = self.usable_policy()?;
+        self.own_room(pczt.len())?;
         Ok(self.add_proposal(self.me, created, policy, pczt))
     }
 
     /// Stores this cosigner's own signed copy.
     pub fn add_own_copy(&mut self, proposal: ProposalId, pczt: Vec<u8>) -> Result<(), NotUsable> {
-        let (_, policy) = self.usable_policy()?;
+        let (_, policy) = self.signing_policy()?;
+        self.own_room(pczt.len())?;
         self.copies.push(SignedCopy {
             proposal,
             from: self.me,
@@ -902,10 +1501,18 @@ impl Session {
         };
         let frames = seal(from, &envelope, payload)?;
         peer.sent = seq;
+        let proposal = match kind {
+            Kind::PcztProposal => Some(ProposalId::of(payload)),
+            Kind::SignedCopy => decode_signed_copy(payload).map(|(p, _)| p),
+            Kind::Status => Status::decode(payload).map(|s| s.proposal),
+            _ => None,
+        };
         self.outbox.extend(frames.into_iter().map(|f| Outgoing {
             to,
             frame: Blob(f),
             delivered: false,
+            kind: Some(kind),
+            proposal,
         }));
         Ok(())
     }
@@ -926,6 +1533,75 @@ impl Session {
         )
     }
 
+    /// Sends this cosigner's refusal, and an accusation for each cosigner
+    /// caught equivocating, each once, with its evidence.
+    pub fn announce(&mut self, from: &Identity, created: u64) -> Result<(), SealError> {
+        if let Some(r) = self.refused.as_ref().filter(|r| !r.announced) {
+            let refuse = Refuse {
+                reason: r.reason,
+                accused: r.accused,
+                evidence: r.evidence.clone(),
+            };
+            self.broadcast(from, Kind::Refuse, created, &refuse.encode())?;
+            let r = self.refused.as_mut().expect("just read");
+            r.announced = true;
+            if r.reason == RefuseReason::Equivocation {
+                if let Some(c) = r.accused.and_then(|a| self.caught.get_mut(&a)) {
+                    c.announced = true;
+                }
+            }
+        }
+        let due: Vec<(Fingerprint, Vec<Evidence>)> = self
+            .caught
+            .iter()
+            .filter(|(_, c)| !c.announced)
+            .map(|(w, c)| (*w, c.evidence.clone()))
+            .collect();
+        for (who, evidence) in due {
+            let refuse = Refuse {
+                reason: RefuseReason::Equivocation,
+                accused: Some(who),
+                evidence,
+            };
+            self.broadcast(from, Kind::Refuse, created, &refuse.encode())?;
+            self.caught.get_mut(&who).expect("listed").announced = true;
+        }
+        Ok(())
+    }
+
+    /// Drops delivered frames whose recipient has shown it has them: setup
+    /// messages once it said Ready (which needs them all), a proposal once it
+    /// signed it, and everything about a proposal once it was submitted.
+    pub fn prune_outbox(&mut self) {
+        let submitted: BTreeSet<ProposalId> = self
+            .statuses
+            .values()
+            .flatten()
+            .map(|s| s.proposal)
+            .collect();
+        let confirmed: Vec<bool> = self
+            .outbox
+            .iter()
+            .map(|o| {
+                let done = |p: &Option<ProposalId>| p.is_some_and(|p| submitted.contains(&p));
+                o.delivered
+                    && match o.kind {
+                        Some(Kind::KeyBatch | Kind::PolicyProposal | Kind::PolicyAck) => {
+                            self.readys.contains_key(&o.to)
+                        }
+                        Some(Kind::PcztProposal) => {
+                            done(&o.proposal)
+                                || o.proposal.is_some_and(|p| self.copy_of(p, &o.to).is_some())
+                        }
+                        Some(Kind::SignedCopy | Kind::Status) => done(&o.proposal),
+                        _ => false,
+                    }
+            })
+            .collect();
+        let mut keep = confirmed.into_iter().map(|c| !c);
+        self.outbox.retain(|_| keep.next().expect("one per frame"));
+    }
+
     // ---- Reporting -------------------------------------------------------
 
     /// Remembers what this cosigner reported, for its own `status`.
@@ -933,37 +1609,36 @@ impl Session {
         self.statuses.entry(self.me).or_default().push(status);
     }
 
-    /// Whether the others were told that this cosigner refused.
-    pub fn own_refusal_reported(&self) -> bool {
-        self.statuses
-            .get(&self.me)
-            .is_some_and(|l| l.iter().any(|s| s.code == StatusCode::Refused))
-    }
-
     /// The transaction ID that a cosigner reported for a proposal. It is a
     /// claim of that cosigner.
     pub fn reported_txid(&self, id: ProposalId) -> Option<(Fingerprint, String)> {
         self.statuses.iter().find_map(|(who, list)| {
             list.iter()
-                .find(|s| s.code == StatusCode::Broadcast && s.proposal == id)
+                .find(|s| s.proposal == id)
                 .map(|s| (*who, hex::encode(&s.txid)))
         })
     }
 
-    /// Cosigners that reported refusing the setup, with their reasons.
+    /// Cosigners that refused the setup or accused someone, with what they said.
     pub fn peer_refusals(&self) -> Vec<(String, String)> {
-        self.statuses
+        self.peer_refusals
             .iter()
-            .filter(|(who, _)| **who != self.me)
-            .flat_map(|(who, list)| list.iter().map(move |s| (who, s)))
-            .filter(|(_, s)| s.code == StatusCode::Refused)
-            .map(|(who, s)| (self.name_of(who), s.text.clone()))
+            .flat_map(|(who, list)| list.iter().map(move |r| (who, r)))
+            .map(|(who, (reason, accused))| {
+                let accused = accused.map(|a| self.name_of(&a)).unwrap_or_default();
+                (self.name_of(who), reason.describe(&accused))
+            })
             .collect()
     }
 
     /// Whether the key batch and the acknowledgement of `who` are here.
     pub fn received(&self, who: &Fingerprint) -> (bool, bool) {
         (self.batches.contains_key(who), self.acks.contains_key(who))
+    }
+
+    /// Whether the Ready statement of `who` is here.
+    pub fn has_ready(&self, who: &Fingerprint) -> bool {
+        self.readys.contains_key(who)
     }
 
     /// Sequence numbers below the highest seen that never arrived: messages
@@ -973,7 +1648,7 @@ impl Session {
             .iter()
             .filter_map(|(who, peer)| {
                 let last = *peer.seen.keys().chain(peer.partial.keys()).max()?;
-                let gaps: Vec<u64> = (1..=last)
+                let gaps: Vec<u64> = (peer.floor + 1..=last)
                     .filter(|s| !peer.seen.contains_key(s))
                     .take(20)
                     .collect();

@@ -1,6 +1,10 @@
-# Zunker Cosign wire protocol, version 1
+# Zunker Cosign wire protocol, version 2
 
 Status: draft, implemented by this repository, **not reviewed**. Testnet and regtest only.
+
+Version 2 adds the Ready round and signed refusals with evidence (REVIEW.md H1), and binds
+the session to the payload type and the devtool commit. Version 1 sessions are not
+compatible; set them up again.
 
 MUST, SHOULD and MAY are as in BCP 14. Integers are little-endian. `||` is
 concatenation. `H_p(x)` is BLAKE2b with a 32-byte output and the 16-byte personalization
@@ -68,13 +72,17 @@ change.
 ## 4. Session
 
 ```
-session = H_"ZCosignSession_1"(network[1] || len(name)[1] || name || k[1] || n[1] || keys[4]
+session = H_"ZCosignSession_2"(network[1] || len(name)[1] || name || k[1] || n[1] || keys[4]
+            || payload_type[2] || devtool_commit[20]
             || fingerprint_1 || ... || fingerprint_n || coordinator_fingerprint || code[16])
 ```
 
 `network` is 1 for Testnet and 2 for regtest; Mainnet has no value. `name` is the wallet's.
-The fingerprints are sorted as byte strings; this is the *roster order*. `code` is 16
-random bytes from the coordinator.
+`payload_type` is the Post payload type of section 2 (`0x5A43`), and `devtool_commit` the
+zcash-devtool commit that the implementation pins. Two builds that differ in either are in
+different sessions from the start, and do not fail later with a refusal. The fingerprints
+are sorted as byte strings; this is the *roster order*. `code` is 16 random bytes from the
+coordinator.
 
 Every cosigner computes `session` from what *its own user* stated. Cosigners who disagree
 about anything in it are in different sessions and reject each other's messages. Names,
@@ -85,7 +93,7 @@ signing keys and mailboxes in a roster MUST be pairwise distinct.
 ```
 offset  size
      0     4  magic "ZCSG"
-     4     1  version = 1
+     4     1  version = 2
      5     1  kind (section 6)
      6     1  network
      7    32  session
@@ -103,12 +111,15 @@ offset  size
 ```
 
 The signature is by the sender's signing key over everything before it, with the RFC 10073
-context `zunker-cosign/v1/frame`. Every frame is signed separately for each recipient.
+context `zunker-cosign/v2/frame`. Every frame is signed separately for each recipient. A
+frame names its sender and is valid under its card alone, so anyone with the cards can
+check a frame that was addressed to someone else. Section 7 uses this for evidence.
 
-**Chunks.** A payload has 1 to 4194304 bytes. It is split into `count = ceil(total /
+**Chunks.** A payload has 1 to 1048576 bytes. It is split into `count = ceil(total /
 258536)` chunks, all of 258536 bytes except the last. Other splits are invalid. The frames
 of one message differ only in `index`, `chunk` and `signature`. Each is signed, so nothing
-unauthenticated is ever buffered.
+unauthenticated is ever buffered. A KeyBatch or PolicyProposal has at most 131072 bytes,
+so it is always one frame.
 
 **Sequence numbers.** `seq` counts the messages from this sender to this recipient in this
 session, from 1. A sender MUST store the frames before it sends them, so that it never signs
@@ -120,18 +131,21 @@ two messages with one number. Sending a message again means sending the same fra
 2. `network` and `session` are the wallet's;
 3. `sender` is another cosigner of the roster, and the signature is valid under its card;
 4. `recipient` is the receiver;
-5. the setup was not refused (section 7);
-6. `seq` was not completed before, and this `index` of it is new. The same content again is
-   a *replay*; other content is a *reused number*. Both are rejected;
-7. when all chunks are here, they hash to `payload_hash`;
-8. the payload decodes, with no bytes left over, and `policy` follows section 6.
+5. the setup was not refused (section 7), or the frame is a Refuse;
+6. `total` is at most the largest payload of its kind (section 9);
+7. `seq` was not completed before, and this `index` of it is new. The same content again is
+   a *replay*; other content is a *reused number*. Both are rejected. A receiver may forget
+   numbers below the highest one up to which all arrived, and reject anything below it as
+   a replay;
+8. a new message fits in the storage limits of section 9;
+9. when all chunks are here, they hash to `payload_hash`;
+10. the payload decodes, with no bytes left over, and `policy` follows section 6.
 
 Order is not required, since servers can reorder. A receiver SHOULD show the user the
-numbers that are missing. At most 8 incomplete messages are held per sender.
+numbers that are missing.
 
-A rejected frame MUST NOT change any other state, except that a *conflict* (section 7)
-ends a setup. Frames for an unknown session are kept, at most 512, because they can belong
-to a wallet that the user has not joined yet.
+A rejected frame MUST NOT change any other state, except that its signed content may be
+evidence of equivocation (section 7).
 
 ## 6. Messages
 
@@ -144,24 +158,61 @@ Every message goes to every other cosigner.
 | 3 | PolicyAck | the policy | `policy_hash[32] \|\| batch_digest_1[32] \|\| ... \|\| batch_digest_n[32] \|\| ack_signature[3373]` |
 | 4 | PcztProposal | the policy | the PCZT |
 | 5 | SignedCopy | the policy | `proposal_id[32] \|\| PCZT` |
-| 6 | Status | the policy, or zero | `code[1] \|\| proposal_id[32] \|\| txid[32] \|\| text` |
+| 6 | Status | the policy | `code[1] \|\| proposal_id[32] \|\| txid[32] \|\| text` |
+| 7 | Ready | the policy | `policy_hash[32] \|\| ack_1 \|\| ... \|\| ack_n \|\| ready_signature[3373]` |
+| 8 | Refuse | the policy, or zero | `reason[1] \|\| accused[32] \|\| count[1] \|\| (type[1] \|\| length[4] \|\| body) * count` |
 
 - The policy hash is `H_"ZcashPQMultisigP"(policy)`, which is the policy ID that devtool
   prints.
 - **A KeyBatch cannot be bound to the policy**, because the policy is made from it. It is
   bound to the session, and the policy is then bound to it: each PolicyAck covers the
   digests of all key batches.
+- A key batch MUST be devtool's binary key batch (`ZPQM`, version 1, type 2) for the
+  wallet's network, and the name in it MUST be the sender's name on its card. devtool's
+  `accept` confirms cosigners by that name.
 - `batch_digest = H_"ZCosignKeyBatch1"(key batch)`, in roster order.
 - `ack_signature` is over `session || policy_hash || batch_digest_1 || ... || batch_digest_n`
-  with the context `zunker-cosign/v1/policy-ack`. It names no recipient, so it can be kept
+  with the context `zunker-cosign/v2/policy-ack`. It names no recipient, so it can be kept
   and shown to others as proof of who approved what.
 - `proposal_id = H_"ZCosignProposal1"(PCZT)`.
-- Status codes: 1 ready, 2 refused, 3 broadcast. `text` is at most 200 characters of
-  printable ASCII. `txid` is in display order. A status is a claim of its sender, shown to
-  the user; no rule depends on it.
+- **Status.** The only code is 3, *broadcast*: the sender submitted the transaction of
+  `proposal_id`, whose ID is `txid` in display order. `text` is at most 200 characters of
+  printable ASCII; this implementation sends none. A receiver MUST reject a Status whose
+  `policy` is not its policy, or that names a proposal it does not hold. A status is a
+  claim of its sender, shown to the user as such; no rule depends on it.
+- **Ready.** Each `ack_i` is the PolicyAck payload of cosigner i, in roster order, all with
+  this policy hash. `ready_signature` is over `session || policy_hash || transcript` with
+  the context `zunker-cosign/v2/ready`, where
 
-A receiver that has no policy yet keeps PcztProposals and SignedCopies, and drops those
-bound to another policy as soon as it has one.
+  ```
+  transcript = H_"ZCosignAckList_2"(session || policy_hash
+                 || fingerprint_1 || policy_1 || batch_digests_1 || ... || fingerprint_n || policy_n || batch_digests_n)
+  ```
+
+  It leaves the acknowledgement signatures out, since ML-DSA signatures are randomized. A
+  receiver checks every acknowledgement in it under its cosigner's card, and the Ready
+  signature under the sender's.
+- **Refuse.** `accused` is a fingerprint of the roster, or zero. It is non-zero exactly
+  for the reasons that name a cosigner. Reasons:
+
+  | Reason | Name | Accuses |
+  |---|---|---|
+  | 1 | Equivocation: `accused` signed two messages that contradict each other | yes |
+  | 2 | PolicyMismatch: the coordinator's policy is not the policy of the batches | no |
+  | 3 | AckMismatch: `accused` acknowledged other batches or another policy | yes |
+  | 4 | InvalidBatch: `accused` sent a key batch of another name, type or network | yes |
+  | 5 | BatchesUnusable: devtool makes no policy of the batches | no |
+  | 6 | OwnKeysMissing: the sender's own keys are not in the policy | no |
+  | 7 | DevtoolDisagrees: devtool reads another policy ID or threshold | no |
+
+  At most 8 pieces of evidence. Type 1 is `fingerprint[32] || PolicyAck payload`; type 2 is
+  `fingerprint[32] || Ready payload`; type 3 is a whole frame of a KeyBatch or
+  PolicyProposal of this session, as its sender signed it, to any recipient. A receiver
+  MUST check every piece under the cards of the session, and reject the whole Refuse if
+  one fails. No text of the sender's machine is sent.
+
+A receiver that has no policy yet keeps PcztProposals, SignedCopies and Ready statements,
+and drops those bound to another policy as soon as it has one.
 
 ## 7. Setup
 
@@ -175,26 +226,68 @@ Each cosigner:
    checks that devtool reads the same policy ID, k and n. Then it sends its PolicyAck.
 4. With a PolicyAck of every cosigner, its own included, where each has this policy hash and
    exactly the batch digests that this cosigner computed, records the policy (devtool
-   `accept`).
+   `accept`), and sends its **Ready** statement over those n acknowledgements.
+5. Holds a Ready statement of every cosigner, its own included, with this policy hash and
+   the same transcript as its own. Only now is the setup *complete*.
 
-**Until step 4 is complete, a cosigner MUST NOT use the policy**: show an address, propose,
-sign or finalize. The implementation checks all n acknowledgement signatures again on every
-such use, and that the digest of its own batch is the one it recorded when it made it.
+**Why step 5.** Step 4 makes each cosigner wait for n acknowledgements that it holds. It
+does not make the honest cosigners agree with *each other*: a cosigner can send different
+acknowledgements to different people, so that one honest cosigner completes step 4 and
+another refuses. Without step 5, the first would show an address, coins would arrive, and
+the second would never sign: one cosigner could hold the funds to ransom (REVIEW.md H1).
+With it, a cosigner that completed step 5 holds a Ready statement from every other
+cosigner, so every honest cosigner has recorded the policy and said Ready, and step 4 below
+makes sure each of them will sign.
 
-A cosigner MUST refuse the setup for good if step 2 or 3 fails, if a PolicyAck differs from
-its own, or if a cosigner sends a second, different KeyBatch, PolicyProposal or PolicyAck.
-It then sends a Status (refused), and the cosigners start again with a new code. After step 4
-such a second message is only rejected: one cosigner must not be able to block the funds of
-the others.
+**What may be used when.**
+
+| Use | Needs |
+|---|---|
+| Sign a proposal, finalize | step 4 complete: n acknowledgements checked again, the policy recorded, own Ready sent |
+| Propose | step 5 complete |
+| Show an address | step 5 complete, no cosigner caught equivocating, no cosigner refused |
+
+The implementation checks all n acknowledgement signatures again on every such use, and that
+the digest of its own batch is the one it recorded when it made it.
+
+**Refusing.** Before it sent its Ready statement, a cosigner MUST refuse the setup for good
+if step 2 or 3 fails, if a PolicyAck differs from its own, if a key batch is invalid, or if
+it catches a cosigner equivocating. It then sends a Refuse with evidence: the messages that
+made it refuse, as they were signed. The cosigners start again with a new code. **After it
+sent its Ready statement, a cosigner never refuses**: others may hold n Ready statements and
+coins may be in the wallet. It still catches and announces cheaters, and no longer shows
+addresses, but it keeps signing, so that the coins can always leave the wallet.
+
+**Equivocation.** A cosigner X is *caught* when the receiver holds two statements that X
+signed in this session and that cannot both be honest:
+
+- two PolicyAcks with a different policy hash or different batch digests;
+- two KeyBatch frames, or two PolicyProposal frames, with different payloads;
+- a KeyBatch frame whose digest is not the digest for X in a PolicyAck of X;
+- a PolicyProposal frame whose hash is not the policy hash of a PolicyAck of X.
+
+Acknowledgements inside a Ready statement count as statements of their signers. On catching
+X, a cosigner sends a Refuse (Equivocation, X) with the two statements, once. A receiver
+checks them and then holds them itself, so it catches X too. A PolicyAck that differs from
+one's own is not yet proof: either its signer lied, or the owner of a batch sent different
+batches to different cosigners. The refusal (AckMismatch) therefore carries that PolicyAck,
+the disputed batch frames as they came, and their owners' PolicyAcks, so that whoever holds
+the other half of the contradiction catches the cheater, and announces it to all.
 
 This meets the rule of ZIP 48 that a wallet establishes the authenticity of each other
 cosigner's batch independently, also when the batch arrives inside a policy: every batch
 comes from its owner, under its owner's signature. Cosign therefore passes every other
 cosigner to devtool's `accept --confirmed`.
 
+**Before a join.** Frames for a session that the receiver has not joined are held only if
+a cosigner whose card the receiver has (in another wallet, or listed with `expect` for the
+wallet it will join) signed them, and only up to 64 per sender and 256 per session; the
+oldest stay. Frames of anyone else are deleted at once, so they never take the place of a
+known cosigner's.
+
 ## 8. Spending
 
-1. Any cosigner makes a PCZT and sends it as a PcztProposal.
+1. Any cosigner whose setup is complete makes a PCZT and sends it as a PcztProposal.
 2. A cosigner that agrees signs *the stored policy's* coins in it. devtool shows every
    payment and the fee first. The result goes to all as a SignedCopy, one per cosigner and
    proposal.
@@ -204,6 +297,16 @@ cosigner to devtool's `accept --confirmed`.
 A SignedCopy proves who sent it, not that the signature inside is valid. Validity is
 checked in step 3. A bad copy can make that fail; the user then names other signers.
 
+devtool reaches the lightwalletd server in steps 1 and 3 over its built-in Tor client
+(`--connection tor`), and fails if Tor cannot be reached, unless the user chose `--no-tor`
+for the wallet. A server on localhost is reached directly.
+
+**The outbox.** A sender keeps every frame until the recipient has shown, by a message it
+signed, that it has it: setup messages once the recipient's Ready statement arrived (it
+needs them all), a proposal once the recipient's SignedCopy for it arrived, and everything
+about a proposal once a broadcast Status for it arrived. Ready statements and refusals are
+kept.
+
 ## 9. Limits
 
 - Confidentiality rests on Post, whose key agreement is not post-quantum.
@@ -211,5 +314,23 @@ checked in step 3. A bad copy can make that fail; the user then names other sign
 - Contact Mailboxes do not rotate. A server sees how many Envelopes of which size class a
   mailbox gets, and when, though not who sends or fetches them.
 - Identities cannot be rotated or revoked; a lost one needs a new wallet.
-- At most 256 proposals and 256 signed copies of each cosigner are kept per wallet.
 - A policy cannot be extended with more keys, because devtool cannot do that yet.
+- A server can withhold the last messages of a sender without a trace in the gaps.
+
+Storage limits, so that no cosigner can grow another's state without bound:
+
+| What | Limit |
+|---|---|
+| A KeyBatch or PolicyProposal | 131072 bytes |
+| A PCZT in a PcztProposal or SignedCopy | 524288 bytes |
+| Any message | 1048576 bytes |
+| Incomplete messages per sender | 4 |
+| Proposals per sender | 16 |
+| SignedCopies per sender | 64 |
+| Status messages per sender | 64 |
+| Bytes of proposals, copies and incomplete messages per sender | 4194304 |
+| The same, with outgoing frames, per wallet | 33554432 |
+| The saved state of a wallet | 100663296 bytes |
+| Message numbers held above the contiguous ones, per sender | 4096 |
+
+A message over a limit is rejected, with an error that names its sender and the limit.

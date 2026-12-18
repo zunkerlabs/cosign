@@ -4,7 +4,9 @@
 //! <home>/identity.json            the identity (secret)
 //! <home>/post-state.json          Post cursors and replay protection
 //! <home>/arti/                    Tor state
-//! <home>/inbox/                   frames fetched but not yet processed
+//! <home>/inbox/                   frames fetched but not yet processed, and
+//!                                 frames held for a wallet not open or not joined
+//! <home>/expected.json            cards expected in wallets not joined yet
 //! <home>/wallets/<name>/session.json
 //! <home>/wallets/<name>/...       the files given to and made by devtool
 //! ```
@@ -16,11 +18,34 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use zunker_client::signed_list::write_atomic;
 
-use crate::identity::{valid_name, Identity};
-use crate::session::Session;
+use crate::frame::Frame;
+use crate::identity::{valid_name, Card, Fingerprint, Identity};
+use crate::session::{Session, SessionId};
 
-/// Frames kept for wallets that do not exist here yet.
-const MAX_HELD: usize = 512;
+/// Frames held from one sender, for wallets that are not open.
+pub const MAX_HELD_PER_SENDER: usize = 64;
+/// Frames held for one session that is not open.
+pub const MAX_HELD_PER_SESSION: usize = 256;
+/// The largest `session.json`. Its parts are capped well below this
+/// ([`crate::session::MAX_STORED_BYTES`]); this is the last stop.
+pub const MAX_SESSION_JSON: usize = 96 * 1024 * 1024;
+
+/// What sorting the held frames did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    /// Frames kept: signed by a known cosigner, within the quotas.
+    pub kept: usize,
+    /// Frames dropped: from a sender this home does not know, or forged.
+    pub unknown: usize,
+    /// Frames dropped: a known sender or a session over its quota.
+    pub over_quota: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Expected {
+    /// Wallet name to the cards of its cosigners, as JSON card files.
+    wallets: std::collections::BTreeMap<String, Vec<Card>>,
+}
 
 /// A cosigner's home directory. While it is open, no other process can open it.
 pub struct Home {
@@ -117,11 +142,78 @@ impl Home {
         self.save(session)
     }
 
-    /// Saves a session.
+    /// Saves a session. Refuses a state over [`MAX_SESSION_JSON`].
     pub fn save(&self, session: &Session) -> Result<()> {
         let path = self.wallet_dir(&session.terms.name)?.join("session.json");
         let text = serde_json::to_string(session)?;
+        if text.len() > MAX_SESSION_JSON {
+            bail!(
+                "the state of wallet {:?} would have {} bytes, more than the limit of {MAX_SESSION_JSON}; it was not saved",
+                session.terms.name,
+                text.len()
+            );
+        }
         write_atomic(&path, &text, true).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Every wallet set up in this home, by name.
+    pub fn wallets(&self) -> Result<Vec<String>> {
+        let dir = self.path("wallets");
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.path().join("session.json").exists() {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn expected(&self) -> Result<Expected> {
+        let path = self.path("expected.json");
+        if !path.exists() {
+            return Ok(Expected::default());
+        }
+        Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+    }
+
+    /// Records the cards of a wallet that this cosigner will join, so that
+    /// their messages are held until then. Each card's fingerprint was compared.
+    pub fn expect(&self, wallet: &str, cards: Vec<Card>) -> Result<()> {
+        if !valid_name(wallet) {
+            bail!("{wallet:?} is not a wallet name");
+        }
+        let mut expected = self.expected()?;
+        expected.wallets.insert(wallet.to_owned(), cards);
+        write_private(
+            &self.path("expected.json"),
+            &serde_json::to_vec_pretty(&expected)?,
+        )
+    }
+
+    /// Forgets the expected cards of a wallet, once it is joined.
+    pub fn joined(&self, wallet: &str) -> Result<()> {
+        let mut expected = self.expected()?;
+        if expected.wallets.remove(wallet).is_some() {
+            write_private(
+                &self.path("expected.json"),
+                &serde_json::to_vec_pretty(&expected)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The cards this home knows: of every wallet here, and expected ones.
+    pub fn known_cards(&self) -> Result<Vec<Card>> {
+        let mut cards: Vec<Card> = self.expected()?.wallets.into_values().flatten().collect();
+        for name in self.wallets()? {
+            cards.extend(self.load(&name)?.terms.roster);
+        }
+        Ok(cards)
     }
 
     /// Loads a session.
@@ -165,14 +257,43 @@ impl Home {
         Ok(files)
     }
 
-    /// Drops the newest frames over the limit. Frames stay in the inbox only if
-    /// no wallet here claims them, and a stranger who knows the mailbox address
-    /// can send such frames.
-    pub fn trim_inbox(&self) -> Result<usize> {
-        let files = self.inbox()?;
-        for f in files.iter().skip(MAX_HELD) {
-            fs::remove_file(f)?;
+    /// Sorts the frames left in the inbox, which no open wallet took. A frame
+    /// is kept only if a cosigner whose card this home knows signed it, and
+    /// only within [`MAX_HELD_PER_SENDER`] and [`MAX_HELD_PER_SESSION`]; the
+    /// oldest stay. Anyone who knows the mailbox address can send frames, so
+    /// all others are deleted at once, and they never take the place of a
+    /// known cosigner's.
+    pub fn keep_held(&self, known: &[Card]) -> Result<Held> {
+        let cards: std::collections::BTreeMap<Fingerprint, &Card> =
+            known.iter().map(|c| (c.fingerprint(), c)).collect();
+        let mut per_sender = std::collections::BTreeMap::<Fingerprint, usize>::new();
+        let mut per_session = std::collections::BTreeMap::<SessionId, usize>::new();
+        let mut held = Held::default();
+        for path in self.inbox()? {
+            let bytes = fs::read(&path)?;
+            let signed_by = Frame::parse(&bytes).and_then(|f| {
+                let card = cards.get(&f.header.sender)?;
+                f.verify(card)
+                    .then_some((f.header.sender, f.header.session))
+            });
+            let Some((sender, session)) = signed_by else {
+                held.unknown += 1;
+                fs::remove_file(path)?;
+                continue;
+            };
+            let (s, w) = (
+                per_sender.entry(sender).or_default(),
+                per_session.entry(session).or_default(),
+            );
+            if *s >= MAX_HELD_PER_SENDER || *w >= MAX_HELD_PER_SESSION {
+                held.over_quota += 1;
+                fs::remove_file(path)?;
+                continue;
+            }
+            *s += 1;
+            *w += 1;
+            held.kept += 1;
         }
-        Ok(files.len().min(MAX_HELD))
+        Ok(held)
     }
 }

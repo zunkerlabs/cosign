@@ -10,10 +10,10 @@ use zunker_client::client::now_secs;
 use crate::channel::Channel;
 use crate::frame::Frame;
 use crate::identity::Identity;
-use crate::message::{Kind, ProposalId, Status, StatusCode};
+use crate::message::{Kind, ProposalId, RefuseReason, Status};
 use crate::multisig::{Devtool, Multisig};
-use crate::session::{Phase, PolicyId, Session};
-use crate::store::{write_private, Home};
+use crate::session::{NotUsable, Phase, PolicyId, Session};
+use crate::store::{write_private, Held, Home};
 
 /// One wallet, with everything needed to work on it.
 pub struct Wallet<'a> {
@@ -28,11 +28,14 @@ pub struct Wallet<'a> {
 /// What one round did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Round {
-    /// Frames that no wallet here claims.
-    pub held: usize,
+    /// Frames for other wallets: kept, or dropped.
+    pub held: Held,
     /// Frames that could not be deposited; they are sent again next time.
     pub unsent: usize,
 }
+
+/// One of the session's checks that a policy may be used for something.
+type Gate = fn(&Session) -> Result<(&[u8], PolicyId), NotUsable>;
 
 impl Wallet<'_> {
     /// Saves the session.
@@ -45,14 +48,25 @@ impl Wallet<'_> {
         Ok(self.home.wallet_dir(&self.session.terms.name)?.join(name))
     }
 
-    /// The verified policy as a file for devtool. Only commands that passed
-    /// [`Session::usable_policy`] get it. It is written again each time, from
-    /// the state that was just checked.
-    pub fn usable_policy_file(&self) -> Result<PathBuf> {
-        let (policy, _) = self.session.usable_policy()?;
+    /// The verified policy as a file for devtool, if `gate` allows its use.
+    /// It is written again each time, from the state that was just checked.
+    fn policy_file(&self, gate: Gate) -> Result<PathBuf> {
+        let (policy, _) = gate(&self.session)?;
         let path = self.file("policy.zpqm")?;
         write_private(&path, policy)?;
         Ok(path)
+    }
+
+    /// The policy file, to propose: every cosigner said Ready over the same
+    /// acknowledgements ([`Session::usable_policy`]).
+    pub fn usable_policy_file(&self) -> Result<PathBuf> {
+        self.policy_file(Session::usable_policy)
+    }
+
+    /// The policy file, to show an address: also no cosigner was caught or
+    /// refused ([`Session::address_policy`]).
+    pub fn address_policy_file(&self) -> Result<PathBuf> {
+        self.policy_file(Session::address_policy)
     }
 
     /// Deposits every frame that was not delivered yet. Stops at the first
@@ -82,8 +96,9 @@ impl Wallet<'_> {
         Ok(0)
     }
 
-    /// Fetches the mailbox and takes in every frame for this wallet.
-    pub async fn receive(&mut self, channel: &mut impl Channel) -> Result<usize> {
+    /// Fetches the mailbox and takes in every frame for this wallet. Frames
+    /// for other wallets are held only if a known cosigner signed them.
+    pub async fn receive(&mut self, channel: &mut impl Channel) -> Result<Held> {
         match channel.receive().await {
             Ok(frames) => self.home.journal(&frames)?,
             Err(e) => eprintln!("Receiving failed, will try again: {e:#}"),
@@ -107,7 +122,8 @@ impl Wallet<'_> {
         for path in done {
             fs::remove_file(path)?;
         }
-        self.home.trim_inbox()
+        let known = self.home.known_cards()?;
+        self.home.keep_held(&known)
     }
 
     /// Takes every setup step that is possible now.
@@ -127,9 +143,8 @@ impl Wallet<'_> {
         if self.session.phase() == Phase::Recording {
             self.record(multisig)?;
         }
-        if let Some(why) = self.session.refused().map(str::to_owned) {
-            self.report_refusal(&why)?;
-        }
+        self.session.announce(self.identity, now_secs())?;
+        self.session.prune_outbox();
         self.save()
     }
 
@@ -156,7 +171,7 @@ impl Wallet<'_> {
         }
         let batch = fs::read(&path)?;
         if !self.session.set_own_batch(batch.clone()) {
-            bail!("zcash-devtool made a key batch for another network than the wallet's; check --network");
+            bail!("zcash-devtool made a key batch for another network or name than the wallet's; check --network and the identity name");
         }
         self.session
             .broadcast(self.identity, Kind::KeyBatch, now_secs(), &batch)?;
@@ -173,7 +188,7 @@ impl Wallet<'_> {
             .context("key batches are missing")?;
         let mut files = Vec::new();
         for (who, batch) in batches {
-            let path = self.file(&format!("received-{}.batch", who.short()))?;
+            let path = self.file(&format!("received-{}.batch", who.file_id()))?;
             write_private(&path, batch)?;
             files.push(path);
         }
@@ -195,8 +210,9 @@ impl Wallet<'_> {
         let rebuilt = match self.build_policy(multisig) {
             Ok(policy) => policy,
             Err(e) => {
+                let detail = format!("{e:#}");
                 self.session
-                    .refuse(format!("the key batches do not make a policy: {e:#}"));
+                    .refuse(RefuseReason::BatchesUnusable, None, Vec::new(), detail);
                 return Ok(());
             }
         };
@@ -216,9 +232,9 @@ impl Wallet<'_> {
         let checked = match multisig.check(&path) {
             Ok(checked) => checked,
             Err(e) => {
-                self.session.refuse(format!(
-                    "this wallet's own keys are not in the policy: {e:#}"
-                ));
+                let detail = format!("{e:#}");
+                self.session
+                    .refuse(RefuseReason::OwnKeysMissing, None, Vec::new(), detail);
                 return Ok(());
             }
         };
@@ -226,8 +242,12 @@ impl Wallet<'_> {
         if (checked.id, checked.required, checked.cosigners)
             != (id, usize::from(terms.required), terms.roster.len())
         {
-            self.session
-                .refuse("devtool reads another policy ID or threshold than agreed".into());
+            self.session.refuse(
+                RefuseReason::DevtoolDisagrees,
+                None,
+                Vec::new(),
+                String::new(),
+            );
             return Ok(());
         }
         if let Some(ack) = self.session.acknowledge(self.identity)? {
@@ -237,8 +257,20 @@ impl Wallet<'_> {
         Ok(())
     }
 
-    /// Step 4: with every acknowledgement here, devtool records the policy.
+    /// Step 4: with every acknowledgement here, devtool records the policy,
+    /// and this cosigner sends its Ready statement.
     fn record(&mut self, multisig: &impl Multisig) -> Result<()> {
+        if !self.session.is_recorded() {
+            self.accept(multisig)?;
+        }
+        if let Some(ready) = self.session.make_ready(self.identity)? {
+            self.session
+                .broadcast(self.identity, Kind::Ready, now_secs(), &ready.encode())?;
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, multisig: &impl Multisig) -> Result<()> {
         let (policy, id) = self.session.acknowledged_policy()?;
         let path = self.file("acknowledged.policy")?;
         write_private(&path, policy)?;
@@ -254,7 +286,7 @@ impl Wallet<'_> {
             .collect();
         multisig.accept(&path, id, (terms.required, terms.roster.len()), &confirmed)?;
         self.session.set_recorded();
-        self.report(Status::new(StatusCode::Ready, ""))
+        Ok(())
     }
 
     fn report(&mut self, status: Status) -> Result<()> {
@@ -262,13 +294,6 @@ impl Wallet<'_> {
             .broadcast(self.identity, Kind::Status, now_secs(), &status.encode())?;
         self.session.add_own_status(status);
         Ok(())
-    }
-
-    fn report_refusal(&mut self, why: &str) -> Result<()> {
-        if self.session.own_refusal_reported() {
-            return Ok(());
-        }
-        self.report(Status::new(StatusCode::Refused, why))
     }
 
     // ---- Spending --------------------------------------------------------
@@ -298,7 +323,7 @@ impl Wallet<'_> {
     /// Signs a proposal, after devtool showed the payments and the user agreed
     /// (or `yes`). Returns `false` if this cosigner had signed it before.
     pub fn sign(&mut self, devtool: &Devtool, id: ProposalId, yes: bool) -> Result<bool> {
-        let policy = self.usable_policy_file()?;
+        let policy = self.policy_file(Session::signing_policy)?;
         if self.session.copy_of(id, &self.session.me).is_some() {
             return Ok(false);
         }
@@ -326,7 +351,7 @@ impl Wallet<'_> {
         signers: &[String],
         broadcast: bool,
     ) -> Result<(String, PathBuf)> {
-        self.session.usable_policy()?;
+        self.session.signing_policy()?;
         let required = usize::from(self.session.terms.required);
         let mut files = vec![self.proposal_file(id)?];
         for copy in self.session.copies(id) {
@@ -335,7 +360,7 @@ impl Wallet<'_> {
             if !wanted || files.len() > required {
                 continue;
             }
-            let path = self.file(&format!("{}.{}.pczt", id.short(), copy.from.short()))?;
+            let path = self.file(&format!("{}.{}.pczt", id.file_id(), copy.from.file_id()))?;
             write_private(&path, &copy.pczt.0)?;
             files.push(path);
         }
@@ -345,16 +370,14 @@ impl Wallet<'_> {
                 files.len() - 1
             );
         }
-        let out = self.file(&format!("{}.tx", id.short()))?;
+        let out = self.file(&format!("{}.tx", id.file_id()))?;
         remove(&out)?;
         let txid = devtool
             .finalize(&files, &out, broadcast)
             .context("a cosigner's copy may be bad; choose others with --signer")?;
         if broadcast {
-            let mut status = Status::new(StatusCode::Broadcast, "");
-            status.proposal = id;
-            status.txid = hex::decode(&txid)?;
-            self.report(status)?;
+            self.report(Status::broadcast(id, hex::decode(&txid)?))?;
+            self.session.prune_outbox();
         }
         self.save()?;
         Ok((txid, out))
@@ -365,7 +388,7 @@ impl Wallet<'_> {
             .session
             .proposal(id)
             .context("there is no such proposal here")?;
-        let path = self.file(&format!("{}.pczt", id.short()))?;
+        let path = self.file(&format!("{}.pczt", id.file_id()))?;
         write_private(&path, &proposal.pczt.0)?;
         Ok(path)
     }

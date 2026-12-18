@@ -8,9 +8,9 @@ macOS 26 (arm64, 8 cores, 8 GB), Rust 1.100.1, the components of
 
 | | Result |
 |---|---|
-| Unit tests | 4 of 4 pass, among them the RFC 10073 vectors |
-| Protocol tests (`tests/flow.rs`) | 16 of 16 pass |
-| Regtest end to end (`tests/e2e_regtest.py`) | 12 of 12 checks pass, in 5 min 28 s with debug builds |
+| Unit tests | 7 of 7 pass, among them the RFC 10073 vectors and the NIST ACVP ML-DSA-65 vectors |
+| Protocol tests (`tests/flow.rs`) | 25 of 25 pass |
+| Regtest end to end (`tests/e2e_regtest.py`) | 12 of 12 checks pass, in 5 min 46 s with debug builds (wire version 2) |
 | Public Testnet: setup | **Done**: 2-of-3, over Tor and the public Post server, in 6 min 17 s |
 | Public Testnet: fund and spend | **Done**: 2 of 3 signed, mined at height 4,755,319 |
 | Clippy with `-D warnings`, rustfmt, rustdoc | Clean |
@@ -65,6 +65,10 @@ sends. The honest side is the real command.
 | Policy that differs between cosigners | The coordinator sends Bob and Carol different batches of its own, each with the policy that fits. Each policy is right by itself; the acknowledgements expose it | `a_policy_that_differs_between_cosigners_is_refused`, `a_lower_threshold_is_refused` |
 | Replayed message | Alice's signed copy and Bob's proposal, sent again to Carol | `replays_are_rejected`: to the same cosigner, to another one, into another wallet, and with a used number |
 | Signature from a non-member | Mallory, who has a cosigner's session file, sends a signed copy under Mallory's own name and under Bob's | `non_members_are_rejected` |
+| Split acknowledgements (REVIEW.md H1) | Carol sends Alice and Bob different acknowledgements. Nobody shows an address; Alice and Bob both name Carol | `split_acknowledgements_never_show_an_address_and_name_the_cheater` |
+| Equivocation in the Ready round | Carol's Ready to Bob carries a second acknowledgement of hers. Both name her; no address; the coins can still be spent | `equivocation_in_the_ready_round_is_caught_and_the_coins_stay_spendable` |
+| False accusation | Bob forges "evidence" against Carol | `an_accusation_needs_real_evidence` |
+| Flooding (REVIEW.md M2, M3) | A cosigner floods proposals and incomplete messages; a stranger floods the held inbox | `a_cosigner_cannot_grow_the_state_past_its_limits`, `strangers_cannot_crowd_out_held_messages_of_expected_cosigners` |
 
 After each refused setup, the regtest test also checks that `address`, `propose`, `sign` and
 `finalize` all fail. `no_policy_is_usable_before_every_acknowledgement` checks the same for

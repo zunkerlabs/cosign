@@ -62,11 +62,26 @@ The transport, the identities and the framing do not belong in ZIP 48.
 - The setup rules, and the gate that no policy is usable before n acknowledgements.
 - Running devtool, and the CLI.
 
+## Before Mainnet
+
+These are known and deliberately left for later. None may stay open on Mainnet.
+
+- **Identity files are encrypted at rest** (REVIEW.md L8). Today `identity.json` holds the
+  signing key and the mailbox key in clear, readable only by its owner. Whoever copies it
+  can speak as that cosigner and read its mailbox, though not spend. Encrypt it with a
+  passphrase, or with devtool's age identity, which the user protects already.
+- **Hybrid ML-KEM encryption in Post**, with forward secrecy (README, Security status).
+- **The independent cryptographic review** of the protocol and the code.
+
 ## Questions for the human review
 
 1. `src/composite.rs`: the use of RFC 10073, and the choice of `ml-dsa` without an audit.
 2. SPEC.md section 4: is everything that the cosigners must agree on in the session hash?
+   Version 2 added the Post payload type and the devtool commit.
 3. SPEC.md section 7: refusing for good on a conflict lets any one cosigner end a setup. We
-   chose that over continuing with someone who contradicts itself.
+   chose that over continuing with someone who contradicts itself. Since version 2 the
+   Ready round makes sure that a refusal can only happen while no honest cosigner has
+   shown an address, and that an equivocation is proven with the signed messages, so the
+   others learn who it was. Check that argument (SPEC.md section 7, "Why step 5").
 4. Identity files are not encrypted at rest. A passphrase, or devtool's age identity, could
    protect them.

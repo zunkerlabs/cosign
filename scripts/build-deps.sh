@@ -30,6 +30,15 @@ if grep 'zcash/librustzcash' "$deps/zcash-devtool/Cargo.lock" | grep -qv "#$LIBR
 fi
 (cd "$deps/zcash-devtool" && cargo build --locked ${regtest:+--features regtest_support})
 cp "$deps/zcash-devtool/target/debug/zcash-devtool" "$deps/bin/"
+# The pin file that `zunker-cosign init` and `join` check: the commit, and the
+# binary's SHA-256, which Cosign then checks before every run of devtool.
+if ! grep -q "DEVTOOL_COMMIT: &str = \"$DEVTOOL_REV\"" src/multisig.rs; then
+  echo "src/multisig.rs pins another devtool commit than scripts/pins.sh" >&2
+  exit 1
+fi
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+printf 'commit %s\nsha256 %s\n' "$DEVTOOL_REV" "$(sha256 "$deps/bin/zcash-devtool")" \
+  > "$deps/bin/zcash-devtool.pin"
 
 if [ -n "$regtest" ]; then
   checkout post "$POST_REPO" "$POST_REV"
