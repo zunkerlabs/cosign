@@ -1,0 +1,59 @@
+# cargo-deny configuration: license and advisory checks, run in CI.
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = false
+
+[advisories]
+# RustSec advisories. Unmaintained crates are reported only when they are
+# direct dependencies of this workspace.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+    # Marvin attack on RSA decryption timing. Pulled in by arti
+    # (tor-llcrypto, tor-key-forge, ssh-key-fork-arti), which uses RSA only to
+    # verify relay identity signatures on public data; nothing here decrypts
+    # or signs with an RSA private key. No fixed `rsa` release exists.
+    { id = "RUSTSEC-2023-0071", reason = "RSA used only for signature verification of public Tor data" },
+    # Bundled SQLite < 3.54: crafted database + WAL file pair can return stale
+    # page-cache memory. Needs a local attacker able to plant both files next to
+    # a database we open: the server's database lives in its own 0700
+    # directory, and arti's cache in the user's owner-only data directory. The
+    # fix needs rusqlite >= 0.41, which arti 0.48 (latest) does not allow
+    # (rusqlite < 0.41, and only one sqlite3 link is permitted). Revisit when
+    # arti moves on. Tracked in SECURITY.md.
+    { id = "RUSTSEC-2026-0459", reason = "local-only; blocked on arti allowing rusqlite >= 0.41" },
+]
+
+[licenses]
+# Permissive licenses compatible with distributing this MIT-licensed project.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "0BSD",
+    # async_executors (via arti): public-domain dedication.
+    "Unlicense",
+    # option-ext (via arti -> directories): file-level copyleft. Using it
+    # unmodified as a dependency is compatible with this MIT project.
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# The Post crates are unreleased and pinned by commit in Cargo.toml.
+allow-git = ["https://github.com/zunkerlabs/post"]
