@@ -23,10 +23,38 @@ checkout() {
   [ "$(git -C "$deps/$1" rev-parse HEAD)" = "$3" ]
 }
 
+# only_crates_io <dir>: refuses to build <dir> if any package of its locked
+# dependency graph comes from anywhere but crates.io (a git repository, a path
+# outside its own workspace, another registry), or if its manifest or any Cargo
+# configuration that applies to it has a [patch] or [replace] section.
+only_crates_io() {
+  cargo metadata --locked --format-version 1 --manifest-path "$1/Cargo.toml" |
+    python3 -I -c '
+import json, os, sys, tomllib
+from pathlib import Path
+meta = json.load(sys.stdin)
+crates_io = {"registry+https://github.com/rust-lang/crates.io-index", "sparse+https://index.crates.io/"}
+own = set(meta["workspace_members"])
+bad = [p["id"] for p in meta["packages"]
+       if not (p["source"] in crates_io or (p["source"] is None and p["id"] in own))]
+root = Path(meta["workspace_root"])
+tables = [root / "Cargo.toml"] + [Path(m) for m in [p["manifest_path"] for p in meta["packages"] if p["id"] in own]]
+home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+for d in [root, *root.parents, home]:
+    tables += [d / ".cargo" / "config.toml", d / ".cargo" / "config"] if d != home else [d / "config.toml", d / "config"]
+for t in dict.fromkeys(tables):
+    if t.is_file():
+        doc = tomllib.loads(t.read_text())
+        bad += [f"[{k}] in {t}" for k in ("patch", "replace") if k in doc]
+if bad:
+    sys.exit("not from crates.io: " + ", ".join(bad))
+'
+}
+
 checkout zcash-devtool "$DEVTOOL_REPO" "$DEVTOOL_REV"
-# The released librustzcash crates only: no git source may replace them.
-if grep -q 'git+https://github.com/zcash/librustzcash' "$deps/zcash-devtool/Cargo.lock"; then
-  echo "zcash-devtool $DEVTOOL_REV builds against a librustzcash git revision, not the released crates" >&2
+# The released librustzcash crates only: nothing may come from git or a patch.
+if ! only_crates_io "$deps/zcash-devtool"; then
+  echo "zcash-devtool $DEVTOOL_REV has a dependency that is not from crates.io" >&2
   exit 1
 fi
 (cd "$deps/zcash-devtool" && cargo build --locked ${regtest:+--features regtest_support})

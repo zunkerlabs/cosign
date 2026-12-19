@@ -87,7 +87,14 @@ impl Wallet<'_> {
                 .terms
                 .card(&item.to)
                 .context("the outbox names no cosigner")?;
-            let sealed = encrypt(card, &item.frame.0)?;
+            let sealed = match encrypt(card, &item.frame.0) {
+                Ok(sealed) => sealed,
+                Err(e) => {
+                    // Keep which frames went out, so that none is sent twice.
+                    self.save()?;
+                    return Err(e.into());
+                }
+            };
             if let Err(e) = channel.send(card.mailbox(), &sealed).await {
                 eprintln!("Sending to {} failed, will try again: {e:#}", card.name());
                 self.save()?;
@@ -107,7 +114,7 @@ impl Wallet<'_> {
             Ok(sealed) => {
                 let mut frames = Vec::with_capacity(sealed.len());
                 for bytes in &sealed {
-                    match decrypt(self.identity, bytes) {
+                    match decrypt(self.identity, self.session.terms.network, bytes) {
                         Ok(frame) => frames.push(frame),
                         Err(reject) => {
                             eprintln!("Rejected a message: {reject}");

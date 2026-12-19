@@ -6518,6 +6518,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "hkdf",
+ "hmac 0.13.0",
  "ml-dsa",
  "ml-kem",
  "orchard",

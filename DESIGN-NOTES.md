@@ -16,8 +16,8 @@ passes the draft's vectors, and a combiner of our own otherwise. The crate quali
 - It is maintained by RustCrypto, who also maintain `ml-dsa`, `ml-kem` and the AEAD and
   HKDF crates used here. 0.1.0 was released on 2026-07-08 and 0.1.1 on 2026-10-01.
 - The draft's test vectors at its current revision (-11, commit `984c2f7`) are byte for
-  byte the ones the crate tests. `x_wing_draft_vectors` checks them again, through the
-  function that Cosign calls. Its description says "draft 06", but key generation, the
+  byte the ones the crate tests. `x_wing_draft_vectors` checks them again, through
+  Cosign's own `KemPublicKey::encapsulate` (a test-only hook supplies the randomness). Its description says "draft 06", but key generation, the
   combiner and the vectors have not changed since.
 - It builds on `ml-kem` 0.3.8, which passes the NIST ACVP vectors for ML-KEM-768
   (`nist_acvp_ml_kem_768_vectors`), and on `x25519-dalek` 3.0.0, which Post uses already.
@@ -28,18 +28,30 @@ fixes it, so two implementations agree byte for byte. A combiner of our own, lik
 BLAKE2b one of zunkerlabs/post PR #30 (`BLAKE2b-256("Zcash_WMsgPQComb", κ ‖ ss ‖ ek ‖ ct ‖
 rcv ‖ epoch)`), would be one more thing to review. X-Wing hashes `ct_X` and `pk_X` but by
 design neither `ct_M` nor `pk_M`; Cosign binds those too, outside the KEM: the HKDF salt is
-a BLAKE2b hash of the whole ciphertext and the recipient's whole KEM key. So the binding
+a BLAKE2b hash of the whole ciphertext, and the HKDF info holds a BLAKE2b hash of the
+recipient's whole KEM key. So the binding
 that PR #30 asks for (both shared secrets, both ciphertexts, the recipient's public keys)
 holds here as well.
 
 **Why in Cosign, not in Post.** Post PR #30 upgrades a Conversation to ML-KEM after its
 first Envelope. Cosign sends only first Envelopes (SPEC.md section 2), so it would never be
-upgraded. Post's classical layer stays, and hides only the cleartext header of section 5.1.
+upgraded. Post's classical layer stays, but hides nothing of Cosign's any more: an
+encrypted frame shows only its magic, its version and the KEM ciphertext (REVIEW-M2.md M1).
+The key is bound to what the recipient knows before decrypting (version, network, its own
+fingerprint and the hash of its own KEM key) and to the whole ciphertext. The wallet,
+policy, sender, number and chunk come from the signed header inside, after decryption.
 
-**The `hazmat` feature.** Cosign calls `encapsulate_deterministic` with 64 bytes from the
-operating system, as `encapsulate_with_rng` does inside the crate. A failure of the random
-generator is then an error and not a panic, and the draft's vectors test the very function
-that runs.
+**Degenerate KEM keys.** `x-wing` accepts an X25519 half of small order and an ML-KEM `t̂`
+of all zeros; each makes one half of X-Wing worthless. Cosign rejects both itself, and runs
+FIPS 203's encapsulation key check on `t̂` itself, wherever a card or identity is read or
+made (REVIEW-M2.md M2).
+
+**`encapsulate_deterministic`.** Cosign calls it with 64 bytes from the operating system,
+as `encapsulate_with_rng` does inside the crate, so that a failure of the random generator
+is an error and not a panic. It is public but `#[doc(hidden)]` in `x-wing` 0.1.1, whether
+or not `hazmat` is on, so not covered by semver: Cosign does not enable `hazmat`, pins
+`x-wing` to `=0.1.1`, calls the function from one wrapper only, and
+`the_hidden_encapsulation_is_unchanged` recomputes it from ML-KEM, X25519 and the combiner.
 
 ## Forward secrecy: the next step, not built
 
@@ -52,13 +64,17 @@ The design for the next milestone, wire version 4:
 
 1. **Epoch keys.** Each cosigner makes a new X-Wing key each week (epoch `e`), and signs
    `fingerprint || e || not_after || kem_key` with the context
-   `zunker-cosign/v4/epoch-key`. The card key, as in version 3, is signed the same way and
-   is used only until a cosigner holds an epoch key of the recipient.
+   `zunker-cosign/v4/epoch-key`. The card key of version 3 is already signed over
+   `fingerprint || H(kem_key) || epoch (0) || not_after`; it is used only until a cosigner
+   holds an epoch key of the recipient. Once an identity has published an epoch key, a
+   statement of epoch 0 is no longer accepted from it. The fingerprint stays the identity's
+   signing key only (SPEC.md section 3), so rotation needs no new comparison.
 2. **Distribution in band.** A new message kind, EpochKey, goes to every cosigner of every
    wallet that the identity is in, encrypted like any frame. A cosigner that is offline
    for a week just gets it later; until then others encrypt to the previous key.
 3. **Which key.** A sender encrypts to the newest epoch key of the recipient whose
-   `not_after` has not passed, and puts `e` in the cleartext header and the label. The
+   `not_after` has not passed, and binds `e` into the key; the recipient tries its few
+   live epoch keys, so `e` need not travel in clear. The
    outbox already keeps signed frames and encrypts at each send, so a frame that is sent
    again goes to the current key.
 4. **Deletion.** A recipient deletes the secret of epoch `e` after a grace period. It must
@@ -68,9 +84,8 @@ The design for the next milestone, wire version 4:
    grace is 5 weeks. The secret of the card key is deleted once every cosigner of every
    wallet confirmed an epoch key (by a message encrypted to it).
 5. **What it gives.** Someone who copies an identity file can read recorded frames of the
-   last few weeks only, not the setup or older spends. It does not hide the cleartext
-   header, which Post's mailbox key still opens; a rotating Pairwise Mailbox in Post
-   (below, "Zunker Post" 3) would.
+   last few weeks only, not the setup or older spends. It does not hide which mailbox gets
+   how much traffic; a rotating Pairwise Mailbox in Post (below, "Zunker Post" 3) would.
 6. **Tests.** Rollover during a setup, a cosigner offline past the grace period, a frame
    sent again after a rollover, an EpochKey signed by another identity, an epoch key whose
    `not_after` passed, and a check that deleted secrets are gone from the identity file.
@@ -132,8 +147,9 @@ The transport, the identities and the framing do not belong in ZIP 48.
 
 1. **Post-quantum key agreement** (zunkerlabs/post#30). Cosign now encrypts its frames
    itself, with X-Wing (above), because PR #30 upgrades Conversations and Cosign uses none.
-   Post's first Envelope stays classical, and so does what it alone hides: the cleartext
-   header of each frame. A post-quantum first Envelope in Post would close that.
+   Post's first Envelope stays classical, but since REVIEW-M2.md M1 it hides nothing of
+   Cosign's: the frame inside is opaque without the recipient's X-Wing key. A post-quantum
+   first Envelope in Post would still protect Post's own fields.
 2. **A registry of payload types.** Cosign uses `0x5A43` without any allocation.
 3. **Deposits over the quota are dropped silently**, and a Contact Mailbox takes deposits
    from anyone. Cosign shows gaps and can send again, but a stranger who knows the address
@@ -177,6 +193,7 @@ These are known and deliberately left for later. None may stay open on Mainnet.
    protect them.
 5. `src/encryption.rs` and SPEC.md section 5.1: the X-Wing encryption of wire version 3.
    In particular the label and the salt (is anything missing that a re-addressed or
-   replayed ciphertext could exploit?), the check that the signed header inside equals the
-   cleartext header, the use of `encapsulate_deterministic` with OS randomness, and the
-   choice to leave the cleartext header to Post's classical encryption.
+   replayed ciphertext could exploit?), the byte comparison of the bound fields with the
+   signed header inside, the checks against degenerate KEM keys, and the use of
+   `encapsulate_deterministic` with OS randomness. REVIEW-M2.md is the internal review of
+   this; its findings are fixed.

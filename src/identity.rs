@@ -1,9 +1,15 @@
 //! A cosigner's long-term identity, the card it gives to the others, and the
 //! fingerprint they compare. SPEC.md section 3.
 //!
-//! A card carries a KEM key for encryption ([`crate::encryption`]), signed by
-//! the card's signing key. The fingerprint covers the signing key, so it
-//! covers the KEM key through that signature.
+//! A card carries a KEM key for encryption ([`crate::encryption`]), with an
+//! epoch and an expiry, all signed by the card's signing key. The fingerprint
+//! covers the signing key, so it covers the KEM key through that signature.
+//!
+//! The fingerprint deliberately does not cover the KEM key itself. People
+//! compare a fingerprint once, out of band; it has to stay the same when the
+//! KEM key changes, which forward secrecy (wire version 4) will make routine.
+//! The epoch and the expiry in the signed statement are what that rotation
+//! will build on.
 
 use std::fmt;
 
@@ -76,14 +82,27 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || " ._-".contains(c))
 }
 
+/// How long a new KEM key may be encrypted to: two years.
+pub const KEM_KEY_LIFETIME: u64 = 2 * 365 * 24 * 60 * 60;
+
 /// The public half of an identity.
 #[derive(Clone)]
 pub struct Card {
     name: String,
     key: VerifyingKey,
     mailbox: String,
-    kem_key: KemPublicKey,
+    kem: KemTerms,
     kem_signature: Vec<u8>,
+}
+
+/// The KEM key of a card and what its signature says about it.
+#[derive(Clone, Debug)]
+struct KemTerms {
+    key: KemPublicKey,
+    /// Counts the KEM keys of the identity. Version 3 has only epoch 0.
+    epoch: u32,
+    /// The last Unix time at which frames may be encrypted to the key.
+    not_after: u64,
 }
 
 /// Only the format is read first, so that a file of an earlier version gets
@@ -101,13 +120,21 @@ struct CardFile {
     signing_key: String,
     mailbox: String,
     kem_key: String,
+    kem_epoch: u32,
+    kem_not_after: u64,
     kem_signature: String,
 }
 
 /// What the signature on a card's KEM key covers: the fingerprint, which
-/// names the identity, and the KEM key.
-fn kem_statement(fingerprint: &Fingerprint, kem_key: &KemPublicKey) -> Vec<u8> {
-    [&fingerprint.0[..], &kem_key.as_bytes()[..]].concat()
+/// names the identity, the hash of the KEM key, its epoch and its expiry.
+fn kem_statement(fingerprint: &Fingerprint, kem: &KemTerms) -> Vec<u8> {
+    [
+        &fingerprint.0[..],
+        &kem.key.hash(),
+        &kem.epoch.to_le_bytes(),
+        &kem.not_after.to_le_bytes(),
+    ]
+    .concat()
 }
 
 impl Card {
@@ -115,7 +142,7 @@ impl Card {
         name: String,
         key: VerifyingKey,
         mailbox: String,
-        kem_key: KemPublicKey,
+        kem: KemTerms,
         kem_signature: Vec<u8>,
     ) -> Result<Self, IdentityError> {
         if !valid_name(&name) {
@@ -126,10 +153,10 @@ impl Card {
             name,
             key,
             mailbox,
-            kem_key,
+            kem,
             kem_signature,
         };
-        let statement = kem_statement(&card.fingerprint(), &card.kem_key);
+        let statement = kem_statement(&card.fingerprint(), &card.kem);
         if !card
             .key
             .verify(KEM_KEY_CONTEXT, &statement, &card.kem_signature)
@@ -157,7 +184,18 @@ impl Card {
     /// The key that frames to this cosigner are encrypted to. Its signature
     /// by [`Card::key`] was checked when the card was read.
     pub fn kem_key(&self) -> &KemPublicKey {
-        &self.kem_key
+        &self.kem.key
+    }
+
+    /// The epoch of the KEM key, which its signature covers.
+    pub fn kem_epoch(&self) -> u32 {
+        self.kem.epoch
+    }
+
+    /// The last Unix time at which frames may be encrypted to the KEM key.
+    /// Its signature covers it.
+    pub fn kem_not_after(&self) -> u64 {
+        self.kem.not_after
     }
 
     /// BLAKE2b-256 over the name, the signing key and the mailbox address.
@@ -185,7 +223,12 @@ impl Card {
             .ok_or(IdentityError::KemKey)?;
         let kem_signature =
             hex::decode(&file.kem_signature).map_err(|_| IdentityError::KemKeyNotSigned)?;
-        Card::new(file.name, key, file.mailbox, kem_key, kem_signature)
+        let kem = KemTerms {
+            key: kem_key,
+            epoch: file.kem_epoch,
+            not_after: file.kem_not_after,
+        };
+        Card::new(file.name, key, file.mailbox, kem, kem_signature)
     }
 
     /// The card file. It does not contain the fingerprint: that has to come from
@@ -196,7 +239,9 @@ impl Card {
             name: self.name.clone(),
             signing_key: hex::encode(self.key.as_bytes()),
             mailbox: self.mailbox.clone(),
-            kem_key: hex::encode(self.kem_key.as_bytes()),
+            kem_key: hex::encode(self.kem.key.as_bytes()),
+            kem_epoch: self.kem.epoch,
+            kem_not_after: self.kem.not_after,
             kem_signature: hex::encode(&self.kem_signature),
         })
         .expect("strings serialize")
@@ -253,33 +298,46 @@ struct IdentityFile {
     name: String,
     signing_secret: Zeroizing<String>,
     kem_secret: Zeroizing<String>,
-    /// The signature on the KEM key, kept so that the card stays the same:
-    /// ML-DSA signatures are randomized.
+    /// The epoch and expiry of the KEM key, and its signature, kept so that
+    /// the card stays the same: ML-DSA signatures are randomized.
+    kem_epoch: u32,
+    kem_not_after: u64,
     kem_signature: String,
     mailbox_secret: Zeroizing<String>,
 }
 
 impl Identity {
-    /// A fresh identity.
+    /// A fresh identity. Its KEM key, of epoch 0, may be encrypted to for
+    /// [`KEM_KEY_LIFETIME`] from now.
     pub fn generate(name: &str) -> Result<Self, IdentityError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        Self::generate_at(name, now)
+    }
+
+    /// [`Identity::generate`], at the Unix time `now`.
+    pub fn generate_at(name: &str, now: u64) -> Result<Self, IdentityError> {
         let signing = SigningKey::generate()?;
         let kem = KemSecretKey::generate()?;
+        let validity = (0, now.saturating_add(KEM_KEY_LIFETIME));
         loop {
             let mut mailbox = Zeroizing::new([0u8; 32]);
             getrandom::fill(mailbox.as_mut()).map_err(|_| OsRandomFailed)?;
             // Almost every string is a valid Orchard spending key; try again if not.
             if bool::from(SpendingKey::from_bytes(*mailbox).is_some()) {
-                return Self::from_parts(name, signing, kem, None, mailbox);
+                return Self::from_parts(name, signing, kem, validity, None, mailbox);
             }
         }
     }
 
-    /// `kem_signature` is the stored signature on the KEM key, or `None` to
-    /// sign it now.
+    /// `validity` is the epoch and expiry of the KEM key. `kem_signature` is
+    /// the stored signature on the KEM key, or `None` to sign it now.
     fn from_parts(
         name: &str,
         signing: SigningKey,
         kem: KemSecretKey,
+        (epoch, not_after): (u32, u64),
         kem_signature: Option<Vec<u8>>,
         mailbox: Zeroizing<[u8; 32]>,
     ) -> Result<Self, IdentityError> {
@@ -287,6 +345,11 @@ impl Identity {
             .address(0)
             .ok_or_else(|| IdentityError::Mailbox("no address".into()))?;
         let key = signing.verifying_key();
+        let terms = KemTerms {
+            key: kem.public_key().clone(),
+            epoch,
+            not_after,
+        };
         let kem_signature = match kem_signature {
             Some(signature) => signature,
             None => {
@@ -294,19 +357,10 @@ impl Identity {
                     return Err(IdentityError::Name);
                 }
                 let fingerprint = fingerprint_of(name, &key, &address);
-                signing.sign(
-                    KEM_KEY_CONTEXT,
-                    &kem_statement(&fingerprint, kem.public_key()),
-                )?
+                signing.sign(KEM_KEY_CONTEXT, &kem_statement(&fingerprint, &terms))?
             }
         };
-        let card = Card::new(
-            name.to_owned(),
-            key,
-            address,
-            kem.public_key().clone(),
-            kem_signature,
-        )?;
+        let card = Card::new(name.to_owned(), key, address, terms, kem_signature)?;
         Ok(Identity {
             signing,
             kem,
@@ -359,7 +413,8 @@ impl Identity {
         Self::from_parts(
             &file.name,
             SigningKey::from_bytes(&signing),
-            KemSecretKey::from_bytes(&kem),
+            KemSecretKey::from_bytes(&kem).ok_or(IdentityError::KemKey)?,
+            (file.kem_epoch, file.kem_not_after),
             Some(kem_signature),
             mailbox,
         )
@@ -375,6 +430,8 @@ impl Identity {
                 name: self.card.name.clone(),
                 signing_secret: Zeroizing::new(hex::encode(&self.signing.to_bytes()[..])),
                 kem_secret: Zeroizing::new(hex::encode(&self.kem.to_bytes()[..])),
+                kem_epoch: self.card.kem.epoch,
+                kem_not_after: self.card.kem.not_after,
                 kem_signature: hex::encode(&self.card.kem_signature),
                 mailbox_secret: Zeroizing::new(hex::encode(&self.mailbox[..])),
             })
@@ -459,14 +516,14 @@ mod tests {
             .signing()
             .sign(
                 KEM_KEY_CONTEXT,
-                &kem_statement(&b.card().fingerprint(), card.kem_key()),
+                &kem_statement(&b.card().fingerprint(), &card.kem),
             )
             .unwrap();
         let other_context = a
             .signing()
             .sign(
                 b"zunker-cosign/v3/frame",
-                &kem_statement(&card.fingerprint(), card.kem_key()),
+                &kem_statement(&card.fingerprint(), &card.kem),
             )
             .unwrap();
         for bad in [over_bob, other_context] {
@@ -488,6 +545,55 @@ mod tests {
             Err(IdentityError::KemKeyNotSigned)
         ));
         assert!(Card::from_json(&card.to_json()).is_ok());
+    }
+
+    /// The epoch and the expiry of the KEM key are signed: changing either
+    /// breaks the signature. The KEM key is signed by its hash.
+    #[test]
+    fn the_kem_epoch_and_expiry_are_signed() {
+        let a = Identity::generate_at("Alice", 1_000).unwrap();
+        let card = a.card();
+        assert_eq!(card.kem_epoch(), 0);
+        assert_eq!(card.kem_not_after(), 1_000 + KEM_KEY_LIFETIME);
+        for (field, value) in [
+            ("kem_epoch", serde_json::Value::from(1)),
+            (
+                "kem_not_after",
+                serde_json::Value::from(card.kem_not_after() + 1),
+            ),
+        ] {
+            let mut json: serde_json::Value = serde_json::from_str(&card.to_json()).unwrap();
+            json[field] = value;
+            assert_eq!(
+                Card::from_json(&json.to_string()).map(|_| ()),
+                Err(IdentityError::KemKeyNotSigned),
+                "{field}"
+            );
+        }
+        let statement = kem_statement(&card.fingerprint(), &card.kem);
+        assert_eq!(statement.len(), 32 + 32 + 4 + 8);
+        assert_eq!(statement[32..64], card.kem_key().hash());
+        let again = Identity::from_json(&a.to_json()).unwrap();
+        assert_eq!(again.card().kem_not_after(), card.kem_not_after());
+    }
+
+    /// A card whose KEM key has a degenerate half is refused before its
+    /// signature is even looked at: X25519 all zero, or ML-KEM `t̂` all zero.
+    #[test]
+    fn a_card_with_a_degenerate_kem_key_is_refused() {
+        let a = Identity::generate("Alice").unwrap();
+        let good = *a.card().kem_key().as_bytes();
+        let mut zero_x = good;
+        zero_x[1184..].fill(0);
+        let mut zero_t = good;
+        zero_t[..1152].fill(0);
+        for bad in [zero_x, zero_t] {
+            let text = with(a.card(), "kem_key", hex::encode(bad));
+            assert_eq!(
+                Card::from_json(&text).map(|_| ()),
+                Err(IdentityError::KemKey)
+            );
+        }
     }
 
     #[test]

@@ -226,7 +226,7 @@ fn take_mail(net: &Net, who: &Party) -> Vec<Vec<u8>> {
     let sealed = net.0.borrow_mut().remove(name).unwrap_or_default();
     sealed
         .iter()
-        .map(|s| decrypt(who.wallet.identity, s).unwrap())
+        .map(|s| decrypt(who.wallet.identity, who.wallet.session.terms.network, s).unwrap())
         .collect()
 }
 
@@ -1219,10 +1219,20 @@ async fn frames_travel_encrypted_to_their_recipient_only() {
                     for batch in batches.iter().filter(|b| !b.is_empty()) {
                         assert!(!sealed.windows(batch.len()).any(|w| w == &batch[..]));
                     }
-                    let frame = decrypt(owner.wallet.identity, sealed).unwrap();
+                    let frame = decrypt(
+                        owner.wallet.identity,
+                        owner.wallet.session.terms.network,
+                        sealed,
+                    )
+                    .unwrap();
                     assert_eq!(Frame::parse(&frame).unwrap().header.recipient, owner.me());
                     for other in p.iter().filter(|x| x.me() != owner.me()) {
-                        assert!(decrypt(other.wallet.identity, sealed).is_err());
+                        assert!(decrypt(
+                            other.wallet.identity,
+                            other.wallet.session.terms.network,
+                            sealed
+                        )
+                        .is_err());
                     }
                     seen += 1;
                 }
@@ -1252,7 +1262,7 @@ async fn a_ciphertext_for_one_cosigner_cannot_be_redirected_to_another() {
         .or_default()
         .push(sealed);
     p[2].round(&net).await;
-    assert!(p[2].rejected("an encrypted frame for another cosigner arrived"));
+    assert!(p[2].rejected("an encrypted frame did not decrypt"));
     // Bob passes the decrypted frame on, with Carol as its recipient.
     let mut readdressed = to_bob[0].clone();
     let at = 7 + 96;
@@ -1296,9 +1306,64 @@ fn a_session_with_an_unsigned_kem_key_does_not_load() {
     let mut json: serde_json::Value = serde_json::to_value(&p[0].wallet.session).unwrap();
     let card = json["terms"]["roster"][1].as_str().unwrap().to_owned();
     let mut card: serde_json::Value = serde_json::from_str(&card).unwrap();
-    let carol = p[2].wallet.identity.kem().public_key().as_bytes();
-    card["kem_key"] = hex::encode(carol).into();
+    // Another cosigner's KEM key: the roster is in no fixed order.
+    let other = p
+        .iter()
+        .map(|x| hex::encode(x.wallet.identity.kem().public_key().as_bytes()))
+        .find(|k| card["kem_key"].as_str() != Some(k))
+        .unwrap();
+    card["kem_key"] = other.into();
     json["terms"]["roster"][1] = card.to_string().into();
     let err = serde_json::from_value::<Session>(json).unwrap_err();
     assert!(err.to_string().contains("not signed"), "{err}");
+}
+
+/// A frame that cannot be encrypted (here: the recipient's KEM key has
+/// expired) stops `flush` with an error, but what was delivered before it is
+/// saved first, so that nothing is sent twice.
+#[tokio::test]
+async fn flush_saves_what_it_delivered_before_an_encryption_error() {
+    let mut p = parties();
+    // Carol's KEM key expired long ago.
+    let expired: &'static Identity =
+        Box::leak(Box::new(Identity::generate_at("Carol", 0).unwrap()));
+    let bob = p[1].me();
+    let alice = &mut p[0].wallet;
+    let mut terms = alice.session.terms.clone();
+    for card in terms.roster.iter_mut() {
+        if card.name() == "Carol" {
+            *card = expired.card().clone();
+        }
+    }
+    let session = Session::new(terms, alice.session.me, DevtoolConfig::default()).unwrap();
+    alice.home.save(&session).unwrap();
+    alice.session = session;
+    let identity = alice.identity;
+    let carol = expired.card().fingerprint();
+    alice
+        .session
+        .send(identity, bob, Kind::Status, PolicyId::NONE, 0, b"to Bob")
+        .unwrap();
+    alice
+        .session
+        .send(
+            identity,
+            carol,
+            Kind::Status,
+            PolicyId::NONE,
+            0,
+            b"to Carol",
+        )
+        .unwrap();
+    let net = Net::default();
+    let mut channel = MemChannel {
+        net: net.clone(),
+        me: identity.card().mailbox().to_owned(),
+    };
+    let err = alice.flush(&mut channel).await.unwrap_err();
+    assert!(err.to_string().contains("has expired"), "{err}");
+    let saved = alice.home.load("Treasury").unwrap();
+    let delivered: Vec<_> = saved.outbox.iter().map(|o| (o.to, o.delivered)).collect();
+    assert_eq!(delivered, [(bob, true), (carol, false)]);
+    assert_eq!(net.0.borrow().values().map(Vec::len).sum::<usize>(), 1);
 }

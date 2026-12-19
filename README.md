@@ -20,19 +20,22 @@ connection to lightwalletd also goes through Tor, unless you choose `--no-tor`.
 - **Encryption is post-quantum (hybrid), since wire version 3.** Every message is
   encrypted to its recipient alone with X-Wing, which combines X25519 and ML-KEM-768;
   a reader must break both. Someone who records the traffic today and has a quantum
-  computer later cannot read the policy, the addresses or the amounts. Each recipient's
-  encryption key is on its card, signed by its identity.
-- **What stays classical.** Post still wraps each message in its own X25519 encryption,
-  which is all that hides a few header fields: which wallet, policy, sender and recipient
-  a message belongs to, and its number. A quantum adversary who recorded the traffic could
-  learn those, not the content.
+  computer later cannot read the policy, the addresses or the amounts, nor which wallet,
+  policy, sender or recipient a message belongs to, nor its number: none of that is outside
+  the post-quantum encryption. Each recipient's encryption key is on its card, signed by
+  its identity; a key with a degenerate X25519 or ML-KEM half is refused.
+- **What stays classical.** Post wraps each message once more in its own X25519
+  encryption. Post's own metadata (which mailbox gets a message, its size class, when) is
+  protected only by that, or not at all.
 - **No forward secrecy yet.** The encryption key on a card is long-term. Whoever later
   copies an identity file can read every recorded message to it. Rotating weekly keys are
   the next step ([DESIGN-NOTES.md](DESIGN-NOTES.md), "Forward secrecy").
+- **Unaudited cryptography.** The `x-wing` 0.1.1, `ml-kem` 0.3.8 and `ml-dsa` 0.1.3 crates
+  have not been independently audited.
 - **Unreviewed.** No human cryptographer has reviewed the protocol or the code, and the
   encryption of version 3 is new. It must be reviewed before anything here is merged,
-  published or relied on. See [REVIEW.md](REVIEW.md) for the internal adversarial review
-  and what it fixed.
+  published or relied on. See [REVIEW.md](REVIEW.md) and [REVIEW-M2.md](REVIEW-M2.md) for
+  the internal adversarial reviews; their findings are fixed.
 - **Testnet and regtest only.** There is no Mainnet option.
 
 ## What you do, and what it does
@@ -85,9 +88,10 @@ channel.
   you that they recorded, but cannot spend: your wallet seed stays in devtool.
 - **Signing without reading.** `sign` shows every payment. Cosign cannot know whether it
   is the one you meant, and `--yes` skips the question.
-- **Recording now, learning who talked later.** The content is safe against a later
-  quantum computer, but the header fields that only Post's classical encryption hides are
-  not: which wallet, policy, sender and recipient each message belongs to.
+- **Recording now, learning traffic patterns later.** Content, wallet, policy, sender,
+  recipient and message number are all inside the post-quantum encryption. What is not:
+  which mailbox receives how many messages, of which size class, and when. A server sees
+  that today; someone who breaks Post's X25519 later learns nothing more of Cosign's.
 - **Being blocked.** During the setup any cosigner can stop it, by staying silent or
   contradicting itself (which names it). A server can withhold messages, and anyone who knows your mailbox
   address can use up its hourly quota. `status` lists messages that are missing;

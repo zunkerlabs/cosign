@@ -34,9 +34,10 @@ to 2048, 32768 or 262144 bytes, and carries it over a Tor circuit of its own. Co
 no Conversations.
 
 Post authenticates no sender. This protocol does not rely on Post for authentication,
-integrity, order, freshness, delivery or the confidentiality of what the frames carry.
-Post's own encryption only hides the cleartext header of section 5.1 from the network
-and the server.
+integrity, order, freshness, delivery or confidentiality. Nothing that says which wallet,
+policy, sender or recipient a frame belongs to, or its number, is outside the
+post-quantum encryption of section 5.1; Post's own encryption adds a classical layer over
+a payload that is already opaque.
 
 ## 3. Identity
 
@@ -52,25 +53,47 @@ An identity has three keys, all generated for this purpose alone:
   messages only. It is a testnet address on regtest too.
 
 A *card* is a JSON file with the fields `format` (`zunker-cosign-card-2`), `name`,
-`signing_key` (hex), `mailbox`, `kem_key` (hex) and `kem_signature` (hex). A name is 1 to
+`signing_key` (hex), `mailbox`, `kem_key` (hex), `kem_epoch` (an integer, 0 in this
+version), `kem_not_after` (a Unix time in seconds) and `kem_signature` (hex). A name is 1 to
 32 characters of `A-Z a-z 0-9 . _ -` and space, starts with a letter or digit, and does not
 end with a space.
 
 ```
 fingerprint   = H_"ZCosignIdentity1"(len(name)[1] || name || signing_key[1984] || mailbox)
-kem_signature = Sign(signing_key, "zunker-cosign/v3/kem-key", fingerprint || kem_key[1216])
+kem_key_hash  = H_"ZCosignKemKey__3"(kem_key[1216])
+kem_signature = Sign(signing_key, "zunker-cosign/v3/kem-key",
+                     fingerprint || kem_key_hash || kem_epoch[4] || kem_not_after[8])
 ```
+
+A new identity signs its KEM key with epoch 0 and an expiry two years ahead. A sender MUST
+NOT encrypt to a KEM key past its `kem_not_after`.
 
 The fingerprint is shown as eight groups of eight hex characters. A card MUST NOT be used
 until its fingerprint was compared, in full, with one that the cosigner itself gave.
 
-The fingerprint does not cover the KEM key; the identity's signature does. A receiver
-MUST reject a card whose `kem_signature` does not verify under its `signing_key`, whose
-`kem_key` is not 1216 bytes, or whose ML-KEM half fails the encapsulation key check of
-FIPS 203, section 7.2. So nobody but the identity can put a KEM key on its card, and a key
-that is only classical or only post-quantum cannot be put there at all. Signing the KEM
-key, rather than hashing it into the fingerprint, lets a later version rotate it under the
-same fingerprint (DESIGN-NOTES.md, "Forward secrecy").
+The fingerprint covers the identity's signing key only, not the KEM key; the identity's
+signature covers the KEM key. An implementation MUST reject, wherever it reads or creates
+a card or an identity, a card:
+
+- whose `kem_signature` does not verify under its `signing_key`;
+- whose `kem_key` is not 1216 bytes;
+- whose ML-KEM half fails the encapsulation key check of FIPS 203, section 7.2 (every
+  12-bit coefficient of `t̂` decodes to less than q = 3329, so that decoding and encoding
+  again gives the same bytes), or whose `t̂` is all zero;
+- whose X25519 half is of small order: its X25519 shared secret with any fixed secret
+  scalar is all zero. That covers the all-zero key and every other low-order encoding.
+
+So nobody but the identity can put a KEM key on its card, and a key with a missing or a
+degenerate half, which anyone who breaks only the other half could read, is rejected even
+when the identity signed it (by mistake, or by a faulty implementation).
+
+**Why the fingerprint does not cover the KEM key.** The fingerprint is compared once, out
+of band, by people. Forward secrecy (DESIGN-NOTES.md, "Forward secrecy") needs KEM keys
+that change often; if the fingerprint covered the KEM key, every change would need a new
+comparison, and in practice nobody would make it. The signed statement covers the KEM key
+by its hash, with an epoch and an expiry, so that a later version can rotate keys under
+the same fingerprint, order them, and let old ones lapse. In version 3 every card has one
+KEM key, of epoch 0.
 
 **Why these crates.** Signatures use RustCrypto's `ml-dsa` 0.1.3 and `ed25519-dalek`
 3.0.0.
@@ -89,15 +112,22 @@ same fingerprint (DESIGN-NOTES.md, "Forward secrecy").
 change.
 
 **Why X-Wing, and these crates.** Encryption uses RustCrypto's `x-wing` 0.1.1, on `ml-kem`
-0.3.8 and `x25519-dalek` 3.0.0, with `hkdf` 0.13 and `chacha20poly1305` 0.11.
+0.3.8 and `x25519-dalek` 3.0.0, with `hmac` 0.13 (HKDF is written out over it, so that its
+PRK is wiped) and `chacha20poly1305` 0.11.
 
 - X-Wing is a hybrid KEM with a published security proof that holds if either X25519 or
   ML-KEM-768 holds. Its combiner, `SHA3-256(ss_M || ss_X || ct_X || pk_X || label)`, is
   fixed by the draft, so Cosign does not invent one.
-- The crate passes the draft's test vectors (at its current revision, -11) through the
-  same function that Cosign calls, and `ml-kem` passes the NIST ACVP vectors for
-  ML-KEM-768. Like `ml-dsa`, **neither has been independently audited**.
-- `x25519-dalek`, `hkdf` and `chacha20poly1305` are already part of Post's dependency tree.
+- The draft's test vectors (at its current revision, -11) pass through Cosign's own
+  encapsulation function, and `ml-kem` passes the NIST ACVP vectors for ML-KEM-768. Like
+  `ml-dsa`, **neither has been independently audited**.
+- Cosign calls `encapsulate_deterministic` with 64 bytes from the operating system, so
+  that a failure of the random generator is an error and not a panic. That function is
+  `#[doc(hidden)]` in `x-wing`, so outside its semver promise: the crate is pinned to
+  exactly 0.1.1, and a test recomputes the function from its parts.
+- `x25519-dalek`, `hmac` and `chacha20poly1305` are already part of Post's dependency tree.
+- The layer above X-Wing (section 5.1) has a known-answer vector,
+  `tests/vectors/cosign-frame-key.json`, computed by a separate Python implementation.
 
 `src/encryption.rs` is the only file that touches these crates.
 
@@ -148,7 +178,7 @@ frame names its sender and is valid under its card alone, so anyone with the car
 check a frame that was addressed to someone else. Section 7 uses this for evidence.
 
 **Chunks.** A payload has 1 to 1048576 bytes. It is split into `count = ceil(total /
-257256)` chunks, all of 257256 bytes except the last: a frame of a full chunk, encrypted,
+257395)` chunks, all of 257395 bytes except the last: a frame of a full chunk, encrypted,
 is the largest Post payload, 262100 bytes. Other splits are invalid. The frames
 of one message differ only in `index`, `chunk` and `signature`. Each is signed, so nothing
 unauthenticated is ever buffered. A KeyBatch or PolicyProposal has at most 131072 bytes,
@@ -190,58 +220,58 @@ fresh X-Wing encapsulation for each frame, and for each time it is sent:
 offset  size
      0     4  magic "ZCSE"
      4     1  version = 3
-     5     1  network
-     6    32  session
-    38    32  policy
-    70    32  sender
-   102    32  recipient
-   134     8  seq
-   142     2  index
-   144  1120  ct            X-Wing ciphertext, ct_M[1088] || ct_X[32]
-  1264     -  sealed        ChaCha20-Poly1305 of the signed frame, with its 16-byte tag
+     5  1120  ct            X-Wing ciphertext, ct_M[1088] || ct_X[32]
+  1125     -  sealed        ChaCha20-Poly1305 of the signed frame, with its 16-byte tag
 ```
 
-Bytes 0 to 143 are the *cleartext header*. Every field after the version is copied from
-the signed frame inside. Then:
+Nothing else is in clear. The key is bound only to what the recipient knows before it
+decrypts:
 
 ```
 (ct, ss)     = XWing.Encaps(kem_key of the recipient's card)
-salt         = H_"ZCosignKemBind_3"(ct || kem_key of the recipient)
-info         = "zunker-cosign/v3/frame-key" || cleartext header
+bound        = "ZCSE" || 3 || network[1] || recipient fingerprint[32] || kem_key_hash[32]
+salt         = H_"ZCosignKemBind_3"(ct[1120])
+info         = "zunker-cosign/v3/frame-key" || bound
 key || nonce = HKDF-SHA-256(salt, ss, info, 44)        key 32 bytes, nonce 12 bytes
-sealed       = ChaCha20-Poly1305(key, nonce, aad = cleartext header || ct, frame)
+sealed       = ChaCha20-Poly1305(key, nonce, aad = "ZCSE" || 3 || ct, frame)
 ```
 
-The key is used for one frame only, so a fixed nonce per key is safe; the nonce is
-derived anyway. The label (`info`) binds the wire version, the network, the session (the
-wallet), the policy, the sender, the recipient, the sequence number and the chunk. The
-salt binds both halves of the ciphertext and both halves of the recipient's KEM key,
-beyond what X-Wing's own combiner binds.
+`network` is the network of the frame's wallet, `kem_key_hash` that of section 3 for the
+recipient's KEM key. Every input has a fixed length, so no two inputs share an encoding;
+an implementation MUST reject a `ct` or a KEM key of another length before it hashes
+anything. The key is used for one frame only, so a fixed nonce per key is safe; the nonce
+is derived anyway. The salt binds both halves of the ciphertext, and `info` both halves of
+the recipient's KEM key, beyond what X-Wing's own combiner binds.
 
 A receiver:
 
 1. rejects a payload that begins with `ZCSG`, the magic of an unencrypted frame, with an
    error that names its version when that is 1 or 2, and a payload whose version byte is
    not 3, also with an error that names an earlier version;
-2. rejects a payload of 1280 bytes or fewer, or of more than 262100;
-3. rejects a payload whose `recipient` is not its own fingerprint;
-4. decapsulates `ct` with its own KEM key, derives the key and nonce as above, and rejects
-   the payload if the tag does not verify;
-5. rejects the frame inside if it does not parse (section 5), or if any of its network,
-   session, policy, sender, recipient, seq and index differs from the cleartext header.
+2. rejects a payload of 1141 bytes or fewer, or of more than 262100;
+3. decapsulates `ct` with its own KEM key, derives the key and nonce from its own network,
+   fingerprint and KEM key, and rejects the payload if the tag does not verify;
+4. rejects the frame inside if it does not parse (section 5), or if `bound`, computed from
+   the version, network and recipient of its signed header and the receiver's own
+   `kem_key_hash`, is not byte for byte the `bound` it derived the key with.
 
-The frame inside then goes through the rules of section 5, signature first.
+The wallet, policy, sender, sequence number and chunk come only from the signed header,
+after decryption. The frame then goes through the rules of section 5, signature first:
+replays and reordering are rejected there, by the sender's sequence numbers in the
+session, exactly as without encryption.
 
 **Why this cannot be re-addressed.** A ciphertext for cosigner A decapsulates under A's KEM
-key only; with B as the `recipient`, B derives another key and the tag fails. If A itself
-decrypts the frame and encrypts it to B, the signed header inside still names A, so step 5
-rejects it under a header that names B, and section 5 rejects it under one that names A.
-Changing the signed header breaks the sender's signature.
+key only, and its key is bound to A's fingerprint and KEM key; B derives another key and
+the tag fails. If A itself decrypts the frame and encrypts it to B, the signed header
+inside still names A, so step 4 rejects it. Changing the signed header breaks the sender's
+signature.
 
 **Why neither half alone is enough.** There is one mode; nothing is negotiated, and no
 message says which algorithm it uses. X-Wing's shared secret is a hash of both component
-secrets, so whoever lacks either one cannot derive the key. A card key with one half
-missing, or with one half replaced, fails its length check or its signature.
+secrets, so whoever lacks either one cannot derive the key. A card key with a missing half
+fails its length check; one with a degenerate half (an X25519 point of small order, an
+all-zero or out-of-range ML-KEM `t̂`) fails the checks of section 3; one with a half
+replaced fails its signature.
 
 ## 6. Messages
 
@@ -405,18 +435,20 @@ kept.
 
 ## 9. Limits
 
-- Confidentiality of the frames is hybrid post-quantum (section 5.1). The cleartext
-  header is protected only by Post's classical encryption: someone who records the
-  traffic and later breaks X25519 learns which session, policy, sender and recipient each
-  frame belongs to, and its number, but not what it carries.
+- Confidentiality of the frames is hybrid post-quantum (section 5.1), and so is everything
+  that says which wallet, policy, sender or recipient a frame belongs to, and its number:
+  none of it is outside that encryption. What Post's own metadata shows (which Contact
+  Mailbox gets an Envelope, its size class, when) is protected only classically, or not
+  at all.
 - No forward secrecy: the KEM key of a card decrypts every frame ever sent to it, and the
   mailbox key every Post Envelope still held. Whoever later copies an identity file can
   read all recorded traffic to it. Rotating, signed epoch keys are the next step
   (DESIGN-NOTES.md, "Forward secrecy").
 - Contact Mailboxes do not rotate. A server sees how many Envelopes of which size class a
   mailbox gets, and when, though not who sends or fetches them.
-- Identities and their KEM keys cannot be rotated or revoked; a lost one needs a new
-  wallet.
+- Identities and their KEM keys cannot be rotated or revoked yet; a lost one needs a new
+  wallet. A KEM key lapses at its `kem_not_after`, after which nobody encrypts to it; the
+  identity then needs a new card, and its wallets a new setup, until rotation exists.
 - A policy cannot be extended with more keys, because devtool cannot do that yet.
 - A server can withhold the last messages of a sender without a trace in the gaps.
 

@@ -3,30 +3,36 @@
 //! Each signed frame is encrypted to its recipient alone: a fresh X-Wing
 //! encapsulation (X25519 and ML-KEM-768, draft-connolly-cfrg-xwing-kem) to the
 //! KEM key on the recipient's card, then HKDF-SHA-256 to a ChaCha20-Poly1305
-//! key and nonce, with a label that names the wire version, the network, the
-//! session, the policy, the sender, the recipient, the sequence number and the
-//! chunk. A reader needs both the X25519 and the ML-KEM shared secret: X-Wing's
-//! combiner hashes both.
+//! key and nonce. A reader needs both the X25519 and the ML-KEM shared secret:
+//! X-Wing's combiner hashes both.
+//!
+//! Nothing travels in clear but the magic, the version and the KEM
+//! ciphertext. The key is bound only to what the recipient knows before it
+//! decrypts: the version, the network, its own fingerprint, the hash of its
+//! own KEM key, and the whole ciphertext. Which wallet, policy, sender,
+//! sequence number and chunk a frame belongs to is read from the signed
+//! header inside, after decryption.
 //!
 //! The frame is signed first and encrypted second, and the signature covers
 //! the recipient. So a recipient that decrypts a frame cannot pass it on to
 //! another cosigner as if it had been sent to that one: the encryption would
-//! be to the wrong key, the label would name the wrong recipient, and the
-//! signed header inside would too.
+//! be to the wrong key and bound to the wrong fingerprint, and the signed
+//! header inside would name the first recipient.
 //!
 //! This module is the only one that uses the KEM, HKDF and AEAD crates, as
 //! [`crate::composite`] is for the signature crates.
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
+use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use x_wing::{Decapsulate, KeyExport, TryKeyInit};
-use zeroize::Zeroizing;
+use x_wing::{Decapsulate, KeyExport, KeyInit, TryKeyInit};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::composite::OsRandomFailed;
-use crate::frame::{Frame, Header, VERSION};
+use crate::frame::{Frame, Header, Network, VERSION};
 use crate::identity::{Card, Fingerprint, Identity};
-use crate::wire::{hash, Reader};
+use crate::wire::hash;
 
 /// An X-Wing encapsulation key: `pk_M[1184] || pk_X[32]`.
 pub const KEM_PUBLIC_KEY_LEN: usize = x_wing::ENCAPSULATION_KEY_SIZE;
@@ -35,37 +41,87 @@ pub const KEM_SECRET_LEN: usize = x_wing::DECAPSULATION_KEY_SIZE;
 /// An X-Wing ciphertext: `ct_M[1088] || ct_X[32]`.
 pub const KEM_CIPHERTEXT_LEN: usize = x_wing::CIPHERTEXT_SIZE;
 const TAG_LEN: usize = 16;
+/// The ML-KEM-768 half of a KEM key: `t̂` (3 × 256 coefficients of 12 bits),
+/// then the 32-byte seed `ρ`.
+const ML_KEM_KEY_LEN: usize = 1184;
+const T_HAT_LEN: usize = 1152;
+/// The ML-KEM modulus.
+const Q: u16 = 3329;
 
 /// `ZCSE`: an encrypted frame.
 const MAGIC: [u8; 4] = *b"ZCSE";
 /// The magic of a frame that is not encrypted. Version 2 sent these to Post.
 const PLAIN_MAGIC: [u8; 4] = *b"ZCSG";
 
-/// The cleartext header: magic, version, network, session, policy, sender,
-/// recipient, seq and index.
-const HEADER_LEN: usize = 4 + 1 + 1 + 4 * 32 + 8 + 2;
+/// What travels in clear in front of the KEM ciphertext: magic and version.
+const PREFIX_LEN: usize = 4 + 1;
 /// What encryption adds to a frame.
-pub const OVERHEAD: usize = HEADER_LEN + KEM_CIPHERTEXT_LEN + TAG_LEN;
+pub const OVERHEAD: usize = PREFIX_LEN + KEM_CIPHERTEXT_LEN + TAG_LEN;
+/// What the key is bound to besides the ciphertext: magic, version, network,
+/// recipient fingerprint, and the hash of the recipient's KEM key.
+const BOUND_LEN: usize = 4 + 1 + 1 + 32 + 32;
 
-/// The HKDF label, in front of the cleartext header.
+/// The HKDF label, in front of the bound fields.
 const KEY_LABEL: &[u8] = b"zunker-cosign/v3/frame-key";
-/// The personalization that binds the KEM ciphertext and the recipient's key.
+/// The personalization of the salt, which binds the KEM ciphertext.
 const BIND_PERSONAL: &[u8; 16] = b"ZCosignKemBind_3";
+/// The personalization of the hash of a KEM key.
+const KEM_KEY_PERSONAL: &[u8; 16] = b"ZCosignKemKey__3";
 /// The signature context of a KEM key on a card.
 pub(crate) const KEM_KEY_CONTEXT: &[u8] = b"zunker-cosign/v3/kem-key";
 
-/// A KEM public key, as it is on a card.
+/// A KEM public key, as it is on a card. Every value of this type passed
+/// [`KemPublicKey::from_bytes`].
 #[derive(Clone)]
 pub struct KemPublicKey {
     key: x_wing::EncapsulationKey,
     bytes: Box<[u8; KEM_PUBLIC_KEY_LEN]>,
 }
 
+/// Whether `t̂ || ρ` passes the encapsulation key check of FIPS 203, section
+/// 7.2 (every 12-bit coefficient of `t̂` is below q, so that decoding and
+/// encoding again gives the same bytes), and `t̂` is not all zero.
+fn ml_kem_key_is_sound(pk_m: &[u8; ML_KEM_KEY_LEN]) -> bool {
+    let t_hat = &pk_m[..T_HAT_LEN];
+    let mut again = [0u8; T_HAT_LEN];
+    let mut nonzero = false;
+    let groups = t_hat.as_chunks::<3>().0.iter();
+    for (&[b0, b1, b2], out) in groups.zip(again.as_chunks_mut::<3>().0) {
+        let (b0, b1, b2) = (u16::from(b0), u16::from(b1), u16::from(b2));
+        // ByteDecode_12, which reduces modulo q, then ByteEncode_12.
+        let c0 = (b0 | (b1 & 0x0f) << 8) % Q;
+        let c1 = (b1 >> 4 | b2 << 4) % Q;
+        nonzero |= c0 != 0 || c1 != 0;
+        out[0] = c0.to_le_bytes()[0];
+        out[1] = (c0 >> 8 | (c1 & 0x0f) << 4).to_le_bytes()[0];
+        out[2] = (c1 >> 4).to_le_bytes()[0];
+    }
+    again[..] == *t_hat && nonzero
+}
+
+/// Whether the X25519 half contributes: its shared secret with a fixed
+/// secret is not all zero. That is false exactly for the points of small
+/// order, in any of their encodings, among them the all-zero key.
+fn x25519_key_is_sound(pk_x: &[u8; 32]) -> bool {
+    let probe = x25519_dalek::StaticSecret::from([0x5a; 32]);
+    probe
+        .diffie_hellman(&x25519_dalek::PublicKey::from(*pk_x))
+        .was_contributory()
+}
+
 impl KemPublicKey {
-    /// From `pk_M || pk_X`. `None` for a wrong length, or an ML-KEM key that
-    /// fails the check of FIPS 203, section 7.2.
+    /// From `pk_M || pk_X`. `None` for a wrong length; an ML-KEM half that
+    /// fails the check of FIPS 203, section 7.2, or whose `t̂` is all zero; or
+    /// an X25519 half of small order. A key with a degenerate half would be
+    /// readable by whoever breaks the other half alone.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let bytes: Box<[u8; KEM_PUBLIC_KEY_LEN]> = Box::new(bytes.try_into().ok()?);
+        let (pk_m, pk_x) = bytes.split_at(ML_KEM_KEY_LEN);
+        if !ml_kem_key_is_sound(pk_m.try_into().ok()?)
+            || !x25519_key_is_sound(pk_x.try_into().ok()?)
+        {
+            return None;
+        }
         let key = x_wing::EncapsulationKey::new_from_slice(&bytes[..]).ok()?;
         Some(KemPublicKey { key, bytes })
     }
@@ -75,13 +131,62 @@ impl KemPublicKey {
         &self.bytes
     }
 
-    /// A fresh encapsulation from the operating system's randomness.
-    fn encapsulate(&self) -> Result<(x_wing::Ciphertext, Zeroizing<[u8; 32]>), OsRandomFailed> {
-        let mut randomness = Zeroizing::new([0u8; x_wing::ENCAPSULATION_RANDOMNESS_SIZE]);
-        getrandom::fill(randomness.as_mut()).map_err(|_| OsRandomFailed)?;
-        let (ct, ss) = self.key.encapsulate_deterministic(&(*randomness).into());
-        Ok((ct, Zeroizing::new(ss.into())))
+    /// `H_"ZCosignKemKey__3"(pk_M || pk_X)`, which the card's signature and
+    /// the key of every frame to this key cover.
+    pub fn hash(&self) -> [u8; 32] {
+        kem_key_hash(&self.bytes)
     }
+
+    /// A fresh encapsulation from the operating system's randomness.
+    fn encapsulate(
+        &self,
+    ) -> Result<([u8; KEM_CIPHERTEXT_LEN], Zeroizing<[u8; 32]>), OsRandomFailed> {
+        let mut randomness = Zeroizing::new([0u8; x_wing::ENCAPSULATION_RANDOMNESS_SIZE]);
+        fill_randomness(&mut randomness)?;
+        Ok(self.encapsulate_with(&randomness))
+    }
+
+    /// The only call of `x_wing::EncapsulationKey::encapsulate_deterministic`.
+    ///
+    /// That function is public but `#[doc(hidden)]` in `x-wing` 0.1.1, with
+    /// or without its `hazmat` feature: it is outside the crate's semver
+    /// promise. Cargo.toml pins `x-wing` to exactly 0.1.1 for this reason,
+    /// and `x_wing_draft_vectors` and `the_hidden_encapsulation_is_unchanged`
+    /// fail if its behaviour changes. `randomness` must be 64 fresh uniform
+    /// bytes, never reused.
+    fn encapsulate_with(
+        &self,
+        randomness: &[u8; x_wing::ENCAPSULATION_RANDOMNESS_SIZE],
+    ) -> ([u8; KEM_CIPHERTEXT_LEN], Zeroizing<[u8; 32]>) {
+        let (ct, mut ss) = self.key.encapsulate_deterministic(randomness.into());
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&ss);
+        ss[..].zeroize();
+        (ct.into(), out)
+    }
+}
+
+/// See [`KemPublicKey::hash`]. `key` has the length of a KEM key.
+fn kem_key_hash(key: &[u8; KEM_PUBLIC_KEY_LEN]) -> [u8; 32] {
+    hash(KEM_KEY_PERSONAL, &[key])
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The randomness of the next encapsulation on this thread, for tests
+    /// that check known answers through [`KemPublicKey::encapsulate`].
+    static TEST_RANDOMNESS: std::cell::Cell<Option<[u8; 64]>> = const { std::cell::Cell::new(None) };
+}
+
+/// The randomness of an encapsulation: the operating system's, except where
+/// a test set it.
+fn fill_randomness(out: &mut [u8; 64]) -> Result<(), OsRandomFailed> {
+    #[cfg(test)]
+    if let Some(given) = TEST_RANDOMNESS.with(std::cell::Cell::take) {
+        *out = given;
+        return Ok(());
+    }
+    getrandom::fill(out).map_err(|_| OsRandomFailed)
 }
 
 impl std::fmt::Debug for KemPublicKey {
@@ -97,20 +202,26 @@ pub struct KemSecretKey {
 }
 
 impl KemSecretKey {
-    /// A fresh key from the operating system's randomness.
+    /// A fresh key from the operating system's randomness. A seed whose
+    /// public key is degenerate (which no one is expected ever to draw) is
+    /// drawn again.
     pub fn generate() -> Result<Self, OsRandomFailed> {
-        let mut seed = Zeroizing::new([0u8; KEM_SECRET_LEN]);
-        getrandom::fill(seed.as_mut()).map_err(|_| OsRandomFailed)?;
-        Ok(Self::from_bytes(&seed))
+        loop {
+            let mut seed = Zeroizing::new([0u8; KEM_SECRET_LEN]);
+            getrandom::fill(seed.as_mut()).map_err(|_| OsRandomFailed)?;
+            if let Some(key) = Self::from_bytes(&seed) {
+                return Ok(key);
+            }
+        }
     }
 
-    /// From the 32-byte seed. Every seed is a key.
-    pub fn from_bytes(seed: &[u8; KEM_SECRET_LEN]) -> Self {
-        let key = x_wing::DecapsulationKey::from(*seed);
+    /// From the 32-byte seed. `None` if its public key fails
+    /// [`KemPublicKey::from_bytes`].
+    pub fn from_bytes(seed: &[u8; KEM_SECRET_LEN]) -> Option<Self> {
+        let key = x_wing::DecapsulationKey::new(seed.into());
         let public =
-            KemPublicKey::from_bytes(&x_wing::Decapsulator::encapsulation_key(&key).to_bytes())
-                .expect("a derived key is valid");
-        KemSecretKey { key, public }
+            KemPublicKey::from_bytes(&x_wing::Decapsulator::encapsulation_key(&key).to_bytes())?;
+        Some(KemSecretKey { key, public })
     }
 
     /// The seed. Secret.
@@ -124,8 +235,11 @@ impl KemSecretKey {
     }
 
     fn decapsulate(&self, ct: &[u8; KEM_CIPHERTEXT_LEN]) -> Zeroizing<[u8; 32]> {
-        let ct = x_wing::Ciphertext::from(*ct);
-        Zeroizing::new(self.key.decapsulate(&ct).into())
+        let mut ss = self.key.decapsulate(ct.into());
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&ss);
+        ss[..].zeroize();
+        out
     }
 }
 
@@ -138,6 +252,9 @@ pub enum EncryptError {
     /// The card is not the frame's recipient.
     #[error("the frame is for another cosigner than this card")]
     WrongCard,
+    /// The KEM key on the recipient's card is past its expiry.
+    #[error("the encryption key on the card of {0} has expired; it needs a new identity")]
+    KeyExpired(String),
     /// Randomness failed.
     #[error(transparent)]
     Random(#[from] OsRandomFailed),
@@ -152,57 +269,92 @@ pub enum DecryptError {
     /// Not an encrypted frame of any known version, or of the wrong length.
     #[error("a message that is not an encrypted frame arrived")]
     Malformed,
-    /// Encrypted to another cosigner.
-    #[error("an encrypted frame for another cosigner arrived")]
-    NotForMe,
     /// The authentication tag did not verify: changed on the way, encrypted
-    /// to another key, or under another label.
-    #[error("an encrypted frame did not decrypt: it was changed, or encrypted to another key")]
+    /// to another key, for another cosigner or network.
+    #[error("an encrypted frame did not decrypt: it was changed, or encrypted to another cosigner or key")]
     Decrypt,
-    /// The frame inside is malformed, or its signed header is not the
-    /// cleartext header.
-    #[error("an encrypted frame holds a frame with other header fields than its own")]
+    /// The frame inside is malformed, or its signed header names another
+    /// network or recipient than the key was bound to.
+    #[error("an encrypted frame holds a frame for another cosigner or network")]
     Mismatch,
 }
 
-/// The cleartext header of an encrypted frame: everything its label binds.
-fn header_bytes(h: &Header) -> [u8; HEADER_LEN] {
-    let mut out = [0u8; HEADER_LEN];
+/// What the key of a frame is bound to besides its ciphertext, as canonical
+/// bytes: magic, version, network, the recipient's fingerprint and the hash
+/// of its KEM key.
+fn bound_bytes(
+    version: u8,
+    network: Network,
+    recipient: &Fingerprint,
+    kem_key_hash: &[u8; 32],
+) -> [u8; BOUND_LEN] {
+    let mut out = [0u8; BOUND_LEN];
     let mut at = 0;
     for part in [
         &MAGIC[..],
-        &[VERSION, h.network.to_byte()],
-        &h.session.0,
-        &h.policy.0,
-        &h.sender.0,
-        &h.recipient.0,
-        &h.seq.to_le_bytes(),
-        &h.index.to_le_bytes(),
+        &[version, network.to_byte()],
+        &recipient.0,
+        kem_key_hash,
     ] {
         out[at..at + part.len()].copy_from_slice(part);
         at += part.len();
     }
-    debug_assert_eq!(at, HEADER_LEN);
+    debug_assert_eq!(at, BOUND_LEN);
     out
 }
 
-/// The AEAD key and nonce: HKDF-SHA-256 with the X-Wing shared secret as the
-/// input key material, a salt that binds the KEM ciphertext and the
-/// recipient's KEM key, and an info that binds the cleartext header.
+/// The bound fields as the signed header of a frame gives them.
+fn bound_of_header(h: &Header, kem_key_hash: &[u8; 32]) -> [u8; BOUND_LEN] {
+    bound_bytes(VERSION, h.network, &h.recipient, kem_key_hash)
+}
+
+/// HKDF-SHA-256 (RFC 5869) to 44 bytes, by hand, so that the PRK is wiped.
+/// `hmac` and `sha2` are built with `zeroize`, so the HMAC states are too.
+fn hkdf_sha256(salt: &[u8; 32], ikm: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; 44]> {
+    let mac = |key: &[u8], parts: &[&[u8]]| -> Zeroizing<[u8; 32]> {
+        let mut m = <Hmac<Sha256>>::new_from_slice(key).expect("HMAC takes any key length");
+        for part in parts {
+            m.update(part);
+        }
+        let mut out = Zeroizing::new([0u8; 32]);
+        // `CtOutput` wipes itself on drop; copy out of it by reference.
+        out.copy_from_slice(m.finalize().as_bytes());
+        out
+    };
+    let prk = mac(salt, &[ikm]);
+    let t1 = mac(&prk[..], &[info, &[1]]);
+    let t2 = mac(&prk[..], &[&t1[..], info, &[2]]);
+    let mut okm = Zeroizing::new([0u8; 44]);
+    okm[..32].copy_from_slice(&t1[..]);
+    okm[32..].copy_from_slice(&t2[..12]);
+    okm
+}
+
+/// The AEAD key and nonce, as `okm[..32]` and `okm[32..]`: HKDF-SHA-256 with
+/// the X-Wing shared secret as the input key material, a salt that binds the
+/// whole KEM ciphertext, and an info that binds the version, the network,
+/// the recipient and its KEM key. `None` for a ciphertext or a key of the
+/// wrong length, so that no two inputs of different shapes share a hash.
 fn derive(
     ss: &[u8; 32],
-    header: &[u8; HEADER_LEN],
     ct: &[u8],
-    recipient_key: &KemPublicKey,
-) -> (ChaCha20Poly1305, [u8; 12]) {
-    let salt = hash(BIND_PERSONAL, &[ct, recipient_key.as_bytes()]);
-    let mut info = Vec::with_capacity(KEY_LABEL.len() + HEADER_LEN);
-    info.extend_from_slice(KEY_LABEL);
-    info.extend_from_slice(header);
-    let mut okm = Zeroizing::new([0u8; 44]);
-    hkdf::Hkdf::<Sha256>::new(Some(&salt), ss)
-        .expand(&info, okm.as_mut())
-        .expect("44 bytes is a valid HKDF-SHA-256 length");
+    network: Network,
+    recipient: &Fingerprint,
+    recipient_key: &[u8],
+) -> Option<Zeroizing<[u8; 44]>> {
+    let ct: &[u8; KEM_CIPHERTEXT_LEN] = ct.try_into().ok()?;
+    let recipient_key: &[u8; KEM_PUBLIC_KEY_LEN] = recipient_key.try_into().ok()?;
+    let salt = hash(BIND_PERSONAL, &[ct]);
+    let bound = bound_bytes(VERSION, network, recipient, &kem_key_hash(recipient_key));
+    let mut info = [0u8; KEY_LABEL.len() + BOUND_LEN];
+    info[..KEY_LABEL.len()].copy_from_slice(KEY_LABEL);
+    info[KEY_LABEL.len()..].copy_from_slice(&bound);
+    Some(hkdf_sha256(&salt, ss, &info))
+}
+
+/// The AEAD instance and nonce of `okm`. The instance wipes its key on drop
+/// (`chacha20poly1305` is built with `zeroize`).
+fn aead_of(okm: &[u8; 44]) -> (ChaCha20Poly1305, [u8; 12]) {
     let key = ChaCha20Poly1305::new_from_slice(&okm[..32]).expect("32 bytes");
     let nonce: [u8; 12] = okm[32..].try_into().expect("12 bytes");
     (key, nonce)
@@ -210,27 +362,51 @@ fn derive(
 
 /// Encrypts a signed frame to its recipient, whose card is `to`.
 pub fn encrypt(to: &Card, frame: &[u8]) -> Result<Vec<u8>, EncryptError> {
+    encrypt_at(to, frame, now())
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// [`encrypt`], at the Unix time `now`.
+pub(crate) fn encrypt_at(to: &Card, frame: &[u8], now: u64) -> Result<Vec<u8>, EncryptError> {
     let parsed = Frame::parse(frame).ok_or(EncryptError::NotAFrame)?;
     if parsed.header.recipient != to.fingerprint() {
         return Err(EncryptError::WrongCard);
     }
-    let header = header_bytes(&parsed.header);
+    if now > to.kem_not_after() {
+        return Err(EncryptError::KeyExpired(to.name().to_owned()));
+    }
     let (ct, ss) = to.kem_key().encapsulate()?;
-    Ok(seal(&header, &ct, &ss, to.kem_key(), frame))
+    Ok(seal(
+        &ss,
+        &ct,
+        parsed.header.network,
+        &parsed.header.recipient,
+        to.kem_key(),
+        frame,
+    ))
 }
 
-/// `header || ct || ChaCha20-Poly1305(frame)`, under the key that `ss`, `ct`,
-/// the recipient's KEM key and `header` give.
+/// `magic || version || ct || ChaCha20-Poly1305(frame)`, under the key that
+/// `ss`, `ct`, the network, the recipient and its KEM key give.
 fn seal(
-    header: &[u8; HEADER_LEN],
-    ct: &[u8],
     ss: &[u8; 32],
+    ct: &[u8; KEM_CIPHERTEXT_LEN],
+    network: Network,
+    recipient: &Fingerprint,
     recipient_key: &KemPublicKey,
     frame: &[u8],
 ) -> Vec<u8> {
-    let (aead, nonce) = derive(ss, header, ct, recipient_key);
-    let mut aad = Vec::with_capacity(HEADER_LEN + KEM_CIPHERTEXT_LEN);
-    aad.extend_from_slice(header);
+    let okm = derive(ss, ct, network, recipient, recipient_key.as_bytes())
+        .expect("fixed-length ciphertext and key");
+    let (aead, nonce) = aead_of(&okm);
+    let mut aad = Vec::with_capacity(PREFIX_LEN + KEM_CIPHERTEXT_LEN);
+    aad.extend_from_slice(&MAGIC);
+    aad.push(VERSION);
     aad.extend_from_slice(ct);
     let sealed = aead
         .encrypt(
@@ -246,36 +422,11 @@ fn seal(
     out
 }
 
-/// The cleartext header of an encrypted frame, parsed.
-struct Clear {
-    version: u8,
-    network: u8,
-    session: [u8; 32],
-    policy: [u8; 32],
-    sender: [u8; 32],
-    recipient: Fingerprint,
-    seq: u64,
-    index: u16,
-}
-
-fn parse_clear(bytes: &[u8]) -> Option<Clear> {
-    let mut r = Reader::new(bytes);
-    (r.array()? == MAGIC).then_some(())?;
-    Some(Clear {
-        version: r.u8()?,
-        network: r.u8()?,
-        session: r.array()?,
-        policy: r.array()?,
-        sender: r.array()?,
-        recipient: Fingerprint(r.array()?),
-        seq: r.u64()?,
-        index: r.u16()?,
-    })
-}
-
-/// Decrypts a frame that arrived for `me`, and returns the signed frame
-/// inside. Its signature is not checked here: the session does that.
-pub fn decrypt(me: &Identity, bytes: &[u8]) -> Result<Vec<u8>, DecryptError> {
+/// Decrypts a frame that arrived for `me` on `network`, and returns the
+/// signed frame inside. Its signature is not checked here: the session does
+/// that, and it takes the wallet, policy, sender, sequence number and chunk
+/// from the signed header alone.
+pub fn decrypt(me: &Identity, network: Network, bytes: &[u8]) -> Result<Vec<u8>, DecryptError> {
     if let Some(rest) = bytes.strip_prefix(&PLAIN_MAGIC) {
         // Versions 1 and 2 sent signed frames without this layer.
         return Err(match rest.first() {
@@ -283,10 +434,11 @@ pub fn decrypt(me: &Identity, bytes: &[u8]) -> Result<Vec<u8>, DecryptError> {
             _ => DecryptError::Malformed,
         });
     }
-    let clear = parse_clear(bytes).ok_or(DecryptError::Malformed)?;
-    if clear.version != VERSION {
-        return Err(if clear.version < VERSION {
-            DecryptError::OldVersion(clear.version)
+    let rest = bytes.strip_prefix(&MAGIC).ok_or(DecryptError::Malformed)?;
+    let version = *rest.first().ok_or(DecryptError::Malformed)?;
+    if version != VERSION {
+        return Err(if version < VERSION {
+            DecryptError::OldVersion(version)
         } else {
             DecryptError::Malformed
         });
@@ -294,35 +446,21 @@ pub fn decrypt(me: &Identity, bytes: &[u8]) -> Result<Vec<u8>, DecryptError> {
     if bytes.len() <= OVERHEAD || bytes.len() > crate::frame::MAX_SEALED {
         return Err(DecryptError::Malformed);
     }
-    if clear.recipient != me.card().fingerprint() {
-        return Err(DecryptError::NotForMe);
-    }
-    let (header, rest) = bytes.split_at(HEADER_LEN);
-    let header: &[u8; HEADER_LEN] = header.try_into().expect("split there");
-    let (ct, sealed) = rest.split_at(KEM_CIPHERTEXT_LEN);
-    let ct: &[u8; KEM_CIPHERTEXT_LEN] = ct.try_into().expect("split there");
+    let (aad, sealed) = bytes.split_at(PREFIX_LEN + KEM_CIPHERTEXT_LEN);
+    let ct: &[u8; KEM_CIPHERTEXT_LEN] = aad[PREFIX_LEN..].try_into().expect("split there");
+    let fingerprint = me.card().fingerprint();
+    let key = me.kem().public_key();
     let ss = me.kem().decapsulate(ct);
-    let (aead, nonce) = derive(&ss, header, ct, me.kem().public_key());
+    let okm =
+        derive(&ss, ct, network, &fingerprint, key.as_bytes()).ok_or(DecryptError::Malformed)?;
+    let (aead, nonce) = aead_of(&okm);
     let frame = aead
-        .decrypt(
-            (&nonce).into(),
-            Payload {
-                msg: sealed,
-                aad: &bytes[..HEADER_LEN + KEM_CIPHERTEXT_LEN],
-            },
-        )
+        .decrypt((&nonce).into(), Payload { msg: sealed, aad })
         .map_err(|_| DecryptError::Decrypt)?;
-    // The signed header inside must say exactly what the label bound.
+    // The signed header inside must name exactly what the key was bound to.
     let inner = Frame::parse(&frame).ok_or(DecryptError::Mismatch)?;
-    let h = &inner.header;
-    let same = h.network.to_byte() == clear.network
-        && h.session.0 == clear.session
-        && h.policy.0 == clear.policy
-        && h.sender.0 == clear.sender
-        && h.recipient == clear.recipient
-        && h.seq == clear.seq
-        && h.index == clear.index;
-    if !same {
+    let mine = bound_bytes(VERSION, network, &fingerprint, &key.hash());
+    if bound_of_header(&inner.header, &key.hash()) != mine {
         return Err(DecryptError::Mismatch);
     }
     Ok(frame)
@@ -331,16 +469,18 @@ pub fn decrypt(me: &Identity, bytes: &[u8]) -> Result<Vec<u8>, DecryptError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{seal as sign, Envelope, Network};
+    use crate::frame::{seal as sign, Envelope};
     use crate::message::Kind;
     use crate::session::{PolicyId, SessionId};
     use ml_kem::{EncapsulationKey, MlKem768};
 
+    const NET: Network = Network::Regtest;
+
     /// A signed frame from `from` to `to`.
-    fn frame(from: &Identity, to: &Identity, seq: u64) -> Vec<u8> {
+    fn frame_on(from: &Identity, to: &Identity, seq: u64, network: Network) -> Vec<u8> {
         let envelope = Envelope {
             kind: Kind::KeyBatch,
-            network: Network::Regtest,
+            network,
             session: SessionId([5; 32]),
             policy: PolicyId::NONE,
             recipient: to.card().fingerprint(),
@@ -350,8 +490,16 @@ mod tests {
         sign(from, &envelope, b"a key batch").unwrap().remove(0)
     }
 
+    fn frame(from: &Identity, to: &Identity, seq: u64) -> Vec<u8> {
+        frame_on(from, to, seq, NET)
+    }
+
     fn three() -> [Identity; 3] {
         ["Alice", "Bob", "Carol"].map(|n| Identity::generate(n).unwrap())
+    }
+
+    fn hex_of(v: &serde_json::Value, k: &str) -> Vec<u8> {
+        hex::decode(v[k].as_str().unwrap()).unwrap()
     }
 
     #[test]
@@ -360,116 +508,200 @@ mod tests {
         let plain = frame(&alice, &bob, 1);
         let sealed = encrypt(bob.card(), &plain).unwrap();
         assert_eq!(sealed.len(), plain.len() + OVERHEAD);
-        assert_eq!(decrypt(&bob, &sealed), Ok(plain.clone()));
-        assert_eq!(decrypt(&carol, &sealed), Err(DecryptError::NotForMe));
+        // SPEC.md, sections 5 and 5.1.
+        assert_eq!((OVERHEAD, crate::frame::CHUNK_LEN), (1141, 257_395));
+        assert_eq!(decrypt(&bob, NET, &sealed), Ok(plain.clone()));
+        assert_eq!(decrypt(&carol, NET, &sealed), Err(DecryptError::Decrypt));
+        // Bound to the network too.
+        assert_eq!(
+            decrypt(&bob, Network::Test, &sealed),
+            Err(DecryptError::Decrypt)
+        );
         // Every encryption is a fresh encapsulation.
         let again = encrypt(bob.card(), &plain).unwrap();
-        assert_ne!(again[HEADER_LEN..], sealed[HEADER_LEN..]);
+        assert_ne!(again[PREFIX_LEN..], sealed[PREFIX_LEN..]);
         // A card is used only for the frame's own recipient.
         assert_eq!(encrypt(carol.card(), &plain), Err(EncryptError::WrongCard));
         assert_eq!(encrypt(bob.card(), b"ZCSG"), Err(EncryptError::NotAFrame));
     }
 
-    /// A changed bit anywhere fails: the cleartext header (bound by the label
-    /// and as associated data), either half of the KEM ciphertext, the
-    /// encrypted frame and the tag.
+    /// Nothing about the wallet, the policy, the sender, the recipient, the
+    /// sequence number or the chunk is in clear: only the magic, the version
+    /// and the KEM ciphertext, which is fresh randomness.
+    #[test]
+    fn no_cosign_metadata_travels_in_clear() {
+        let [alice, bob, _] = three();
+        let plain = frame(&alice, &bob, 0x0102_0304_0506_0708);
+        let h = Frame::parse(&plain).unwrap().header;
+        let sealed = encrypt(bob.card(), &plain).unwrap();
+        assert_eq!(&sealed[..PREFIX_LEN], b"ZCSE\x03");
+        let fields: [&[u8]; 6] = [
+            &h.session.0,
+            &h.sender.0,
+            &h.recipient.0,
+            &bob.kem().public_key().hash(),
+            &h.seq.to_le_bytes(),
+            &h.payload_hash,
+        ];
+        for field in fields {
+            for part in field.chunks(8) {
+                assert!(!sealed.windows(part.len()).any(|w| w == part));
+            }
+        }
+        // The signed frame from seq 1 and from seq 2 encrypt to prefixes that
+        // differ only in the fresh ciphertext.
+        let other = encrypt(bob.card(), &frame(&alice, &bob, 2)).unwrap();
+        assert_eq!(sealed[..PREFIX_LEN], other[..PREFIX_LEN]);
+    }
+
+    /// A changed bit anywhere fails: the prefix, either half of the KEM
+    /// ciphertext, the encrypted frame and the tag.
     #[test]
     fn tampering_with_either_half_of_the_ciphertext_fails() {
         let [alice, bob, _] = three();
         let sealed = encrypt(bob.card(), &frame(&alice, &bob, 1)).unwrap();
-        let ct_m = HEADER_LEN..HEADER_LEN + 1088;
-        let ct_x = HEADER_LEN + 1088..HEADER_LEN + KEM_CIPHERTEXT_LEN;
+        let ct_m = PREFIX_LEN..PREFIX_LEN + 1088;
+        let ct_x = PREFIX_LEN + 1088..PREFIX_LEN + KEM_CIPHERTEXT_LEN;
         let mut checked = 0;
-        for i in (0..sealed.len()).filter(|i| *i < HEADER_LEN + KEM_CIPHERTEXT_LEN || i % 7 == 0) {
+        for i in (0..sealed.len()).filter(|i| *i < PREFIX_LEN + KEM_CIPHERTEXT_LEN || i % 7 == 0) {
             let mut bad = sealed.clone();
             bad[i] ^= 0x40;
-            let got = decrypt(&bob, &bad);
+            let got = decrypt(&bob, NET, &bad);
             assert!(got.is_err(), "byte {i}");
-            if ct_m.contains(&i) || ct_x.contains(&i) || i >= HEADER_LEN + KEM_CIPHERTEXT_LEN {
+            if i >= PREFIX_LEN {
                 assert_eq!(got, Err(DecryptError::Decrypt), "byte {i}");
             }
             checked += 1;
         }
-        assert!(checked > HEADER_LEN + KEM_CIPHERTEXT_LEN);
+        assert!(checked > PREFIX_LEN + KEM_CIPHERTEXT_LEN);
         // The halves swapped for those of another encapsulation to the same key.
         let other = encrypt(bob.card(), &frame(&alice, &bob, 1)).unwrap();
         for half in [ct_m, ct_x] {
             let mut bad = sealed.clone();
             bad[half.clone()].copy_from_slice(&other[half]);
-            assert_eq!(decrypt(&bob, &bad), Err(DecryptError::Decrypt));
+            assert_eq!(decrypt(&bob, NET, &bad), Err(DecryptError::Decrypt));
         }
         // Shortened or lengthened.
-        assert!(decrypt(&bob, &sealed[..sealed.len() - 1]).is_err());
-        assert!(decrypt(&bob, &[&sealed[..], &[0]].concat()).is_err());
+        assert!(decrypt(&bob, NET, &sealed[..sealed.len() - 1]).is_err());
+        assert!(decrypt(&bob, NET, &[&sealed[..], &[0]].concat()).is_err());
         assert_eq!(
-            decrypt(&bob, &sealed[..OVERHEAD]),
+            decrypt(&bob, NET, &sealed[..OVERHEAD]),
             Err(DecryptError::Malformed)
         );
     }
 
-    /// A recipient that decrypted a frame cannot re-address it: under a
-    /// cleartext header that names another recipient, the signed header
-    /// inside still names the first one.
+    /// A recipient that decrypted a frame cannot re-address it: encrypted to
+    /// another cosigner, the signed header inside still names the first one.
+    /// Nor can it move a frame to another network.
     #[test]
     fn a_ciphertext_cannot_be_redirected_to_another_recipient() {
         let [alice, bob, carol] = three();
         let to_bob = frame(&alice, &bob, 1);
         let sealed = encrypt(bob.card(), &to_bob).unwrap();
-        // The same bytes with Carol named as the recipient: Carol's key does not
-        // decapsulate Bob's ciphertext, and the label changed.
-        let mut readdressed = sealed.clone();
-        let at = 4 + 1 + 1 + 32 * 3;
-        readdressed[at..at + 32].copy_from_slice(&carol.card().fingerprint().0);
-        assert_eq!(decrypt(&carol, &readdressed), Err(DecryptError::Decrypt));
-        // Bob encrypts the frame he got to Carol, under a header naming Carol.
-        let mut header = header_bytes(&Frame::parse(&to_bob).unwrap().header);
-        header[at..at + 32].copy_from_slice(&carol.card().fingerprint().0);
+        // Carol's key does not decapsulate Bob's ciphertext, and the key is
+        // bound to Bob's fingerprint and KEM key.
+        assert_eq!(decrypt(&carol, NET, &sealed), Err(DecryptError::Decrypt));
+        // Bob encrypts the frame he got to Carol, bound to Carol.
         let (ct, ss) = carol.card().kem_key().encapsulate().unwrap();
-        let forged = seal(&header, &ct, &ss, carol.card().kem_key(), &to_bob);
-        assert_eq!(decrypt(&carol, &forged), Err(DecryptError::Mismatch));
-        // Or any other field of the label that differs from the signed one.
-        for (offset, len) in [(5, 1), (6, 32), (38, 32), (70, 32), (134, 8), (142, 2)] {
-            let mut header = header_bytes(&Frame::parse(&to_bob).unwrap().header);
-            header[offset] ^= 1;
-            let (ct, ss) = bob.card().kem_key().encapsulate().unwrap();
-            let forged = seal(&header, &ct, &ss, bob.card().kem_key(), &to_bob);
-            assert_eq!(
-                decrypt(&bob, &forged),
-                Err(DecryptError::Mismatch),
-                "{offset} {len}"
+        let forged = seal(
+            &ss,
+            &ct,
+            NET,
+            &carol.card().fingerprint(),
+            carol.card().kem_key(),
+            &to_bob,
+        );
+        assert_eq!(decrypt(&carol, NET, &forged), Err(DecryptError::Mismatch));
+        // A frame signed for Testnet, encrypted for regtest.
+        let on_test = frame_on(&alice, &bob, 1, Network::Test);
+        let (ct, ss) = bob.card().kem_key().encapsulate().unwrap();
+        let forged = seal(
+            &ss,
+            &ct,
+            NET,
+            &bob.card().fingerprint(),
+            bob.card().kem_key(),
+            &on_test,
+        );
+        assert_eq!(decrypt(&bob, NET, &forged), Err(DecryptError::Mismatch));
+        // Something that is not a frame of this version at all.
+        let (ct, ss) = bob.card().kem_key().encapsulate().unwrap();
+        let junk = seal(
+            &ss,
+            &ct,
+            NET,
+            &bob.card().fingerprint(),
+            bob.card().kem_key(),
+            b"not a frame",
+        );
+        assert_eq!(decrypt(&bob, NET, &junk), Err(DecryptError::Mismatch));
+    }
+
+    /// The check after decryption compares canonical bytes, so every bound
+    /// field takes part.
+    #[test]
+    fn the_inner_check_compares_canonical_bytes() {
+        let [alice, bob, carol] = three();
+        let h = Frame::parse(&frame(&alice, &bob, 1)).unwrap().header;
+        let kh = bob.kem().public_key().hash();
+        let mine = bound_bytes(VERSION, NET, &bob.card().fingerprint(), &kh);
+        assert_eq!(bound_of_header(&h, &kh), mine);
+        assert_ne!(bound_of_header(&h, &carol.kem().public_key().hash()), mine);
+        let mut other = h.clone();
+        other.network = Network::Test;
+        assert_ne!(bound_of_header(&other, &kh), mine);
+        let mut other = h.clone();
+        other.recipient = carol.card().fingerprint();
+        assert_ne!(bound_of_header(&other, &kh), mine);
+        assert_ne!(bound_bytes(2, NET, &bob.card().fingerprint(), &kh), mine);
+    }
+
+    /// `derive` refuses inputs of the wrong length, so that the hashes it
+    /// computes never see two shapes of input.
+    #[test]
+    fn derive_rejects_inputs_of_the_wrong_length() {
+        let sk = KemSecretKey::generate().unwrap();
+        let pk = sk.public_key().as_bytes();
+        let fp = Fingerprint([1; 32]);
+        let ct = [7u8; KEM_CIPHERTEXT_LEN];
+        assert!(derive(&[0; 32], &ct, NET, &fp, pk).is_some());
+        for n in [0, KEM_CIPHERTEXT_LEN - 1, KEM_CIPHERTEXT_LEN + 1] {
+            assert!(derive(&[0; 32], &vec![7; n], NET, &fp, pk).is_none(), "{n}");
+        }
+        for n in [0, KEM_PUBLIC_KEY_LEN - 1, KEM_PUBLIC_KEY_LEN + 1] {
+            assert!(
+                derive(&[0; 32], &ct, NET, &fp, &vec![1; n]).is_none(),
+                "{n}"
             );
         }
     }
 
-    /// There is one mode, and it needs both halves. A ciphertext, a key or a
-    /// derivation with only the classical or only the post-quantum part is
-    /// rejected; so are messages of wire version 2, which had neither.
+    /// There is one mode, and it needs both halves. A ciphertext with only
+    /// the classical or only the post-quantum part, or a derivation from one
+    /// shared secret alone, is rejected; so are messages of wire version 2,
+    /// which had neither.
     #[test]
     fn a_classical_only_or_post_quantum_only_downgrade_is_impossible() {
         use sha3::{Digest, Sha3_256};
         let [alice, bob, _] = three();
         let plain = frame(&alice, &bob, 1);
         let sealed = encrypt(bob.card(), &plain).unwrap();
-        let (header, rest) = sealed.split_at(HEADER_LEN);
-        let header: [u8; HEADER_LEN] = header.try_into().unwrap();
+        let (prefix, rest) = sealed.split_at(PREFIX_LEN);
         let (ct, body) = rest.split_at(KEM_CIPHERTEXT_LEN);
         // A ciphertext with one half only.
         for half in [&ct[..1088], &ct[1088..]] {
-            let short = [&header[..], half, body].concat();
-            assert!(decrypt(&bob, &short).is_err());
+            let short = [prefix, half, body].concat();
+            assert!(decrypt(&bob, NET, &short).is_err());
         }
-        // A key with one half only, or with one half emptied, is no card key.
+        // A key with one half only is no card key (degenerate halves are
+        // rejected too: see `degenerate_kem_keys_are_rejected`).
         let pk = bob.kem().public_key().as_bytes();
         assert!(KemPublicKey::from_bytes(&pk[..1184]).is_none());
         assert!(KemPublicKey::from_bytes(&pk[1184..]).is_none());
         // A sender that derives the key from one shared secret alone, as a
         // downgraded implementation would, is not understood.
         let eseed = [3u8; 64];
-        let (ct, _) = bob
-            .kem()
-            .public_key()
-            .key
-            .encapsulate_deterministic(&eseed.into());
+        let (ct, _) = bob.kem().public_key().encapsulate_with(&eseed);
         let ek_m = EncapsulationKey::<MlKem768>::new_from_slice(&pk[..1184]).unwrap();
         let (_, ss_m) = ek_m.encapsulate_deterministic(&eseed[..32].try_into().unwrap());
         let esk = x25519_dalek::StaticSecret::from(<[u8; 32]>::try_from(&eseed[32..]).unwrap());
@@ -483,40 +715,113 @@ mod tests {
             }
             h.finalize().into()
         };
+        let fp = bob.card().fingerprint();
+        let key = bob.kem().public_key();
         for ss in [
             one_half(&[0; 32], ss_x.as_bytes()),
             one_half(&ss_m, &[0; 32]),
             *ss_x.as_bytes(),
             <[u8; 32]>::try_from(&ss_m[..]).unwrap(),
         ] {
-            let forged = seal(&header, &ct, &ss, bob.kem().public_key(), &plain);
-            assert_eq!(decrypt(&bob, &forged), Err(DecryptError::Decrypt));
+            let forged = seal(&ss, &ct, NET, &fp, key, &plain);
+            assert_eq!(decrypt(&bob, NET, &forged), Err(DecryptError::Decrypt));
         }
         let both = one_half(&ss_m, ss_x.as_bytes());
-        let honest = seal(&header, &ct, &both, bob.kem().public_key(), &plain);
-        assert_eq!(decrypt(&bob, &honest), Ok(plain.clone()));
+        let honest = seal(&both, &ct, NET, &fp, key, &plain);
+        assert_eq!(decrypt(&bob, NET, &honest), Ok(plain.clone()));
         // Version 2 sent the signed frame itself; an encrypted frame with
         // version 2 does not exist, and is refused the same way.
         let mut v2 = plain.clone();
         v2[4] = 2;
-        assert_eq!(decrypt(&bob, &v2), Err(DecryptError::OldVersion(2)));
+        assert_eq!(decrypt(&bob, NET, &v2), Err(DecryptError::OldVersion(2)));
         let mut v2 = sealed.clone();
         v2[4] = 2;
-        assert_eq!(decrypt(&bob, &v2), Err(DecryptError::OldVersion(2)));
+        assert_eq!(decrypt(&bob, NET, &v2), Err(DecryptError::OldVersion(2)));
         assert!(DecryptError::OldVersion(2)
             .to_string()
             .contains("wire version 2"));
         // A signed frame of this version without the encryption is refused too.
-        assert_eq!(decrypt(&bob, &plain), Err(DecryptError::Malformed));
+        assert_eq!(decrypt(&bob, NET, &plain), Err(DecryptError::Malformed));
     }
 
-    fn hex_of(v: &serde_json::Value, k: &str) -> Vec<u8> {
-        hex::decode(v[k].as_str().unwrap()).unwrap()
+    /// The X25519 encodings of points of small order: 0, 1, the two points
+    /// of order 8, p - 1, p and p + 1 (libsodium's list), and each with the
+    /// top bit set, which X25519 ignores.
+    const SMALL_ORDER: [&str; 14] = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880",
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f11d7",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ];
+
+    /// A KEM key with a degenerate half is no KEM key: an X25519 half of
+    /// small order (all zero among them), an ML-KEM `t̂` that is all zero, or
+    /// a coefficient of `t̂` that is not below q.
+    #[test]
+    fn degenerate_kem_keys_are_rejected() {
+        let sk = KemSecretKey::generate().unwrap();
+        let good = *sk.public_key().as_bytes();
+        assert!(KemPublicKey::from_bytes(&good).is_some());
+        // X25519 half all zero, and every other small-order encoding.
+        for point in SMALL_ORDER {
+            let mut bad = good;
+            bad[ML_KEM_KEY_LEN..].copy_from_slice(&hex::decode(point).unwrap());
+            assert!(KemPublicKey::from_bytes(&bad).is_none(), "{point}");
+        }
+        // `x-wing` itself accepts those: the check is Cosign's.
+        let mut zero_x = good;
+        zero_x[ML_KEM_KEY_LEN..].fill(0);
+        assert!(x_wing::EncapsulationKey::new_from_slice(&zero_x).is_ok());
+        // ML-KEM `t̂` all zero, `ρ` kept: x-wing accepts it, Cosign does not.
+        let mut zero_t = good;
+        zero_t[..T_HAT_LEN].fill(0);
+        assert!(x_wing::EncapsulationKey::new_from_slice(&zero_t).is_ok());
+        assert!(KemPublicKey::from_bytes(&zero_t).is_none());
+        // One coefficient out of range, in either position of a 3-byte group:
+        // q itself, and the largest 12-bit value.
+        for (at, bytes) in [
+            (0, [0x01, 0x0d]), // c0 = 0xd01 = 3329
+            (0, [0xff, 0x0f]), // c0 = 4095
+            (1, [0x10, 0xd0]), // c1 = 0xd01 = 3329
+            (1, [0xf0, 0xff]), // c1 = 4095
+        ] {
+            let mut bad = good;
+            let group = 3 * 100;
+            if at == 0 {
+                bad[group] = bytes[0];
+                bad[group + 1] = (bad[group + 1] & 0xf0) | bytes[1];
+            } else {
+                bad[group + 1] = (bad[group + 1] & 0x0f) | bytes[0];
+                bad[group + 2] = bytes[1];
+            }
+            assert!(!ml_kem_key_is_sound(
+                bad[..ML_KEM_KEY_LEN].try_into().unwrap()
+            ));
+            assert!(KemPublicKey::from_bytes(&bad).is_none(), "{at} {bytes:?}");
+        }
+        // The largest coefficient in range is fine.
+        let mut edge = good;
+        edge[0] = 0x00;
+        edge[1] = (edge[1] & 0xf0) | 0x0d; // c0 = 3328
+        assert!(ml_kem_key_is_sound(
+            edge[..ML_KEM_KEY_LEN].try_into().unwrap()
+        ));
     }
 
     /// The test vectors of draft-connolly-cfrg-xwing-kem: key generation from
-    /// a seed, encapsulation from given randomness (through the very function
-    /// that [`encrypt`] calls), and decapsulation.
+    /// a seed, encapsulation from given randomness through
+    /// [`KemPublicKey::encapsulate`] itself (the function that [`encrypt`]
+    /// calls), and decapsulation.
     #[test]
     fn x_wing_draft_vectors() {
         let json: serde_json::Value =
@@ -526,14 +831,15 @@ mod tests {
         for case in cases {
             let seed: [u8; 32] = hex_of(case, "seed").try_into().unwrap();
             assert_eq!(hex_of(case, "sk"), seed);
-            let sk = KemSecretKey::from_bytes(&seed);
+            let sk = KemSecretKey::from_bytes(&seed).unwrap();
             assert_eq!(&sk.public_key().as_bytes()[..], hex_of(case, "pk"));
             let pk = KemPublicKey::from_bytes(&hex_of(case, "pk")).unwrap();
             let eseed: [u8; 64] = hex_of(case, "eseed").try_into().unwrap();
-            let (ct, ss) = pk.key.encapsulate_deterministic(&eseed.into());
+            TEST_RANDOMNESS.with(|r| r.set(Some(eseed)));
+            let (ct, ss) = pk.encapsulate().unwrap();
+            assert_eq!(TEST_RANDOMNESS.with(std::cell::Cell::take), None);
             assert_eq!(&ct[..], hex_of(case, "ct"));
             assert_eq!(&ss[..], hex_of(case, "ss"));
-            let ct: [u8; KEM_CIPHERTEXT_LEN] = hex_of(case, "ct").try_into().unwrap();
             assert_eq!(&sk.decapsulate(&ct)[..], hex_of(case, "ss"));
         }
     }
@@ -631,6 +937,83 @@ mod tests {
         }
     }
 
+    /// `encapsulate_deterministic` is a hidden API of `x-wing`; if a release
+    /// changes how it uses its randomness, this fails. The answer is
+    /// recomputed from the parts: ML-KEM-768 with the first 32 bytes, X25519
+    /// with the last 32, and X-Wing's combiner.
+    #[test]
+    fn the_hidden_encapsulation_is_unchanged() {
+        use sha3::{Digest, Sha3_256};
+        let sk = KemSecretKey::from_bytes(&[0x11; 32]).unwrap();
+        let pk = sk.public_key().as_bytes();
+        let mut eseed = [0u8; 64];
+        for (i, b) in eseed.iter_mut().enumerate() {
+            *b = u8::try_from(i).unwrap();
+        }
+        let (ct, ss) = sk.public_key().encapsulate_with(&eseed);
+        let ek_m = EncapsulationKey::<MlKem768>::new_from_slice(&pk[..1184]).unwrap();
+        let (ct_m, ss_m) = ek_m.encapsulate_deterministic(&eseed[..32].try_into().unwrap());
+        let esk = x25519_dalek::StaticSecret::from(<[u8; 32]>::try_from(&eseed[32..]).unwrap());
+        let ct_x = x25519_dalek::PublicKey::from(&esk);
+        let ss_x = esk.diffie_hellman(&x25519_dalek::PublicKey::from(
+            <[u8; 32]>::try_from(&pk[1184..]).unwrap(),
+        ));
+        assert_eq!(&ct[..1088], &ct_m[..]);
+        assert_eq!(&ct[1088..], ct_x.as_bytes());
+        let mut h = Sha3_256::new();
+        for part in [
+            &ss_m[..],
+            ss_x.as_bytes(),
+            ct_x.as_bytes(),
+            &pk[1184..],
+            br"\.//^\",
+        ] {
+            h.update(part);
+        }
+        assert_eq!(ss[..], h.finalize()[..]);
+        // And it is deterministic in its randomness, and only in it.
+        assert_eq!(sk.public_key().encapsulate_with(&eseed).0, ct);
+        eseed[63] ^= 1;
+        assert_ne!(sk.public_key().encapsulate_with(&eseed).0, ct);
+    }
+
+    /// The hand-written HKDF is RFC 5869's, checked against the `hkdf` crate.
+    #[test]
+    fn hkdf_by_hand_matches_rfc_5869() {
+        let (salt, ikm) = ([0x0b; 32], [0x42; 32]);
+        let info = b"some info";
+        let mut expected = [0u8; 44];
+        hkdf::Hkdf::<Sha256>::new(Some(&salt), &ikm)
+            .expand(info, &mut expected)
+            .unwrap();
+        assert_eq!(*hkdf_sha256(&salt, &ikm, info), expected);
+    }
+
+    /// A known answer for the layer of SPEC.md section 5.1 above X-Wing:
+    /// salt, info, HKDF, and ChaCha20-Poly1305 with its associated data. The
+    /// expected bytes were computed from the SPEC by a separate program
+    /// (Python's `hashlib`, `hmac` and `cryptography`), not by this code.
+    #[test]
+    fn the_frame_key_layer_matches_its_known_answer() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/vectors/cosign-frame-key.json")).unwrap();
+        let ss: [u8; 32] = hex_of(&v, "ss").try_into().unwrap();
+        let ct: [u8; KEM_CIPHERTEXT_LEN] = hex_of(&v, "ct").try_into().unwrap();
+        let pk = KemPublicKey::from_bytes(&hex_of(&v, "kem_key")).unwrap();
+        let fp = Fingerprint(hex_of(&v, "recipient").try_into().unwrap());
+        let network = match v["network"].as_u64().unwrap() {
+            1 => Network::Test,
+            _ => Network::Regtest,
+        };
+        assert_eq!(pk.hash()[..], hex_of(&v, "kem_key_hash"));
+        assert_eq!(hash(BIND_PERSONAL, &[&ct])[..], hex_of(&v, "salt"));
+        let okm = derive(&ss, &ct, network, &fp, pk.as_bytes()).unwrap();
+        assert_eq!(okm[..], hex_of(&v, "okm"));
+        let plaintext = hex_of(&v, "plaintext");
+        let sealed = seal(&ss, &ct, network, &fp, &pk, &plaintext);
+        assert_eq!(sealed, hex_of(&v, "sealed"));
+    }
+
     /// The key depends on both halves: an X25519 secret alone, or an ML-KEM
     /// secret alone, gives another key. This is the combiner of X-Wing,
     /// `SHA3-256(ss_M || ss_X || ct_X || pk_X || label)`, recomputed here
@@ -640,7 +1023,7 @@ mod tests {
         use sha3::{Digest, Sha3_256};
         let sk = KemSecretKey::generate().unwrap();
         let eseed = [7u8; 64];
-        let (ct, ss) = sk.public_key().key.encapsulate_deterministic(&eseed.into());
+        let (ct, ss) = sk.public_key().encapsulate_with(&eseed);
         let (ct_m, ct_x) = ct.split_at(1088);
         let pk_x = &sk.public_key().as_bytes()[1184..];
         // Recompute both component secrets as the sender did.
