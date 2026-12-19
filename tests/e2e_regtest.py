@@ -305,7 +305,8 @@ def run(args, directory, services):
         "the rejection of the changed batch",
         lambda: "the signature of Bob is invalid" in alice_log.read_text(),
     )
-    ok("a key batch changed in transit is rejected")
+    assert "did not decrypt" in alice_log.read_text(), alice_log.read_text()
+    ok("a key batch changed in transit is rejected: in the ciphertext, and in the content")
     bob, bob_log = net.start(
         "Bob", "status", "--wallet", wallet, "--wait-ready", "--poll", "1", "--timeout", "300"
     )

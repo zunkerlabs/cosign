@@ -1,6 +1,7 @@
-//! Frames: the signed unit on the wire. Each Post Envelope carries one frame;
-//! a message that does not fit in one is split over several, and every one of
-//! them is signed. SPEC.md section 5.
+//! Frames: the signed unit on the wire. Each Post Envelope carries one frame,
+//! encrypted to its recipient ([`crate::encryption`]); a message that does not
+//! fit in one is split over several, and every one of them is signed. SPEC.md
+//! section 5.
 
 use crate::composite::{OsRandomFailed, SIGNATURE_LEN};
 use crate::identity::{Card, Fingerprint, Identity};
@@ -11,14 +12,17 @@ use crate::wire::{hash, Reader};
 /// `ZCSG`.
 const MAGIC: [u8; 4] = *b"ZCSG";
 /// The protocol version.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 /// The signature context of a frame.
-const CONTEXT: &[u8] = b"zunker-cosign/v2/frame";
+const CONTEXT: &[u8] = b"zunker-cosign/v3/frame";
 
 /// The length of the fixed fields.
 const HEADER_LEN: usize = 4 + 1 + 1 + 1 + 4 * 32 + 8 + 8 + 2 + 2 + 4 + 32;
-/// The largest Post payload: the 262144-byte size class minus its 44-byte header.
-const MAX_FRAME: usize = 262_144 - 44;
+/// The largest Post payload, and so the largest encrypted frame: the
+/// 262144-byte size class minus its 44-byte header.
+pub const MAX_SEALED: usize = 262_144 - 44;
+/// The largest signed frame: what fits in [`MAX_SEALED`] once encrypted.
+const MAX_FRAME: usize = MAX_SEALED - crate::encryption::OVERHEAD;
 /// Payload bytes in every frame of a message but the last.
 pub const CHUNK_LEN: usize = MAX_FRAME - HEADER_LEN - SIGNATURE_LEN;
 /// The largest message payload. A transaction over 100000 bytes is not

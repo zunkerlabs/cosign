@@ -109,8 +109,8 @@ pub enum TermsError {
     /// The number of keys.
     #[error("a wallet has 1 to 100 keys per cosigner")]
     Keys,
-    /// Two cosigners have the same name or the same signing key.
-    #[error("two cosigners have the same name, signing key or mailbox")]
+    /// Two cosigners have the same name, signing key, mailbox or KEM key.
+    #[error("two cosigners have the same name, signing key, mailbox or KEM key")]
     Repeated,
     /// The coordinator is not a cosigner.
     #[error("the coordinator is not one of the cosigners")]
@@ -141,6 +141,12 @@ impl Terms {
         if !distinct(self.roster.iter().map(|c| c.name().as_bytes()).collect())
             || !distinct(self.roster.iter().map(|c| c.key().as_bytes()).collect())
             || !distinct(self.roster.iter().map(|c| c.mailbox().as_bytes()).collect())
+            || !distinct(
+                self.roster
+                    .iter()
+                    .map(|c| &c.kem_key().as_bytes()[..])
+                    .collect(),
+            )
         {
             return Err(TermsError::Repeated);
         }
@@ -163,7 +169,7 @@ impl Terms {
         let devtool = hex::decode(DEVTOOL_COMMIT).expect("a constant commit ID");
         let fingerprints: Vec<u8> = self.roster.iter().flat_map(|c| c.fingerprint().0).collect();
         SessionId(hash(
-            b"ZCosignSession_2",
+            b"ZCosignSession_3",
             &[
                 &[self.network.to_byte(), len(name.len())],
                 name,

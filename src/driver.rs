@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use zunker_client::client::now_secs;
 
 use crate::channel::Channel;
+use crate::encryption::{decrypt, encrypt};
 use crate::frame::Frame;
 use crate::identity::Identity;
 use crate::message::{Kind, ProposalId, RefuseReason, Status};
@@ -69,8 +70,9 @@ impl Wallet<'_> {
         self.policy_file(Session::address_policy)
     }
 
-    /// Deposits every frame that was not delivered yet. Stops at the first
-    /// failure, so that the order of messages is kept; returns how many are left.
+    /// Deposits every frame that was not delivered yet, each encrypted to its
+    /// recipient with a fresh encapsulation. Stops at the first failure, so
+    /// that the order of messages is kept; returns how many are left.
     pub async fn flush(&mut self, channel: &mut impl Channel) -> Result<usize> {
         // On disk first: a frame that was sent must never be signed anew with
         // the same sequence number.
@@ -85,7 +87,15 @@ impl Wallet<'_> {
                 .terms
                 .card(&item.to)
                 .context("the outbox names no cosigner")?;
-            if let Err(e) = channel.send(card.mailbox(), &item.frame.0).await {
+            let sealed = match encrypt(card, &item.frame.0) {
+                Ok(sealed) => sealed,
+                Err(e) => {
+                    // Keep which frames went out, so that none is sent twice.
+                    self.save()?;
+                    return Err(e.into());
+                }
+            };
+            if let Err(e) = channel.send(card.mailbox(), &sealed).await {
                 eprintln!("Sending to {} failed, will try again: {e:#}", card.name());
                 self.save()?;
                 return Ok(self.session.outbox.iter().filter(|o| !o.delivered).count());
@@ -96,11 +106,24 @@ impl Wallet<'_> {
         Ok(0)
     }
 
-    /// Fetches the mailbox and takes in every frame for this wallet. Frames
-    /// for other wallets are held only if a known cosigner signed them.
+    /// Fetches the mailbox, decrypts what arrived, and takes in every frame
+    /// for this wallet. Frames for other wallets are held only if a known
+    /// cosigner signed them.
     pub async fn receive(&mut self, channel: &mut impl Channel) -> Result<Held> {
         match channel.receive().await {
-            Ok(frames) => self.home.journal(&frames)?,
+            Ok(sealed) => {
+                let mut frames = Vec::with_capacity(sealed.len());
+                for bytes in &sealed {
+                    match decrypt(self.identity, self.session.terms.network, bytes) {
+                        Ok(frame) => frames.push(frame),
+                        Err(reject) => {
+                            eprintln!("Rejected a message: {reject}");
+                            self.session.note_rejection(reject.to_string());
+                        }
+                    }
+                }
+                self.home.journal(&frames)?;
+            }
             Err(e) => eprintln!("Receiving failed, will try again: {e:#}"),
         }
         let mine = self.session.terms.id();

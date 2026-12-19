@@ -315,7 +315,7 @@ Fixed on branch `review-fixes`. The wire protocol is now version 2 (SPEC.md).
 | M1 | devtool runs with `--connection tor`, and fails closed; `--no-tor` must be chosen at setup | e2e (regtest server on localhost) |
 | M2 | Held frames only from known or `expect`ed cosigners, signature checked, 64 per sender and 256 per session, oldest kept | `strangers_cannot_crowd_out_held_messages_of_expected_cosigners` |
 | M3 | Per-sender caps on proposals, copies, statuses, incomplete messages and bytes; a total cap; a cap on `session.json` | `a_cosigner_cannot_grow_the_state_past_its_limits` |
-| M4 | README "Security status" section | |
+| M4 | Wire version 3 (milestone 2): every frame is encrypted to its recipient with X-Wing (X25519 + ML-KEM-768), under a KEM key that the card carries and the identity signs (SPEC.md section 5.1). Forward secrecy is still open (DESIGN-NOTES.md, "Forward secrecy") | `x_wing_draft_vectors`, `nist_acvp_ml_kem_768_vectors`, `tampering_with_either_half_of_the_ciphertext_fails`, `a_classical_only_or_post_quantum_only_downgrade_is_impossible`, `a_ciphertext_cannot_be_redirected_to_another_recipient`, `a_ciphertext_for_one_cosigner_cannot_be_redirected_to_another`, `a_kem_key_that_is_not_signed_is_rejected`, `frames_travel_encrypted_to_their_recipient_only` |
 | L1 | File names use 16-byte IDs | |
 | L2 | The name in a key batch must be the sender's card name | `a_key_batch_under_another_name_is_refused_and_names_its_sender` |
 | L3 | No local paths in errors; refusals carry a reason code, not text | `devtool_errors_show_file_names_not_paths` |

@@ -1,5 +1,5 @@
-//! The threshold wallet commands of `zcash-devtool` (PR #283, pinned in
-//! `scripts/pins.sh`). Cosign never parses keys or PCZTs itself: devtool
+//! The threshold wallet commands of `zcash-devtool` (merged to its main by
+//! PR #283, pinned in `scripts/pins.sh`). Cosign never parses keys or PCZTs itself: devtool
 //! derives, checks, signs and finalizes, and Cosign moves the files.
 
 use std::ffi::{OsStr, OsString};
@@ -19,7 +19,7 @@ macro_rules! args {
 
 /// The zcash-devtool commit that Cosign is built and tested against
 /// (`scripts/pins.sh`). It is part of every session ID.
-pub const DEVTOOL_COMMIT: &str = "23870ea42590c95502f5fc0ba50c7a698e7f434a";
+pub const DEVTOOL_COMMIT: &str = "8bb1378341765f2f0c88499a0b35581f24c905c1";
 
 /// How to run devtool for one wallet.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -1,11 +1,10 @@
 # Every external component that Cosign is built and tested against, by commit.
 # Sourced by build-deps.sh. Cargo.toml pins the Post crates to POST_REV too.
 
-# zcash/zcash-devtool PR #283 (branch pq-multisig).
+# zcash/zcash-devtool main, at the merge of PR #283 (threshold wallets). It builds
+# against the released librustzcash crates from crates.io, with no git patches.
 DEVTOOL_REPO=https://github.com/zcash/zcash-devtool
-DEVTOOL_REV=23870ea42590c95502f5fc0ba50c7a698e7f434a
-# The librustzcash revision that this devtool commit has to build against.
-LIBRUSTZCASH_REV=ce4f4a9d616687f557ce1a161de11be59e385c20
+DEVTOOL_REV=8bb1378341765f2f0c88499a0b35581f24c905c1
 # zunkerlabs/post: the client crate, and the Mailbox Server for tests.
 POST_REPO=https://github.com/zunkerlabs/post
 POST_REV=d5907964732e6ca90a6e2d938ddcb41b3be2410f
