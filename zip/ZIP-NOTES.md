@@ -31,5 +31,7 @@ No byte layout of SPEC.md sections 3 to 6 differs from the code.
 11. **Held frames on another network.** Frames are decrypted under the open wallet's network,
     so frames for a wallet on another network fail to decrypt. They are not held as
     SPEC.md section 7, "Before a join", suggests.
-12. **Preamble (ZIP 0).** The request asked for "Type" and "Authors". ZIP 0 requires
-    `Category:` and `Owners:` (with an email address, SHOULD). The draft will use those.
+12. **Preamble and section names (ZIP 0).** The request asked for "Type" and "Authors".
+    ZIP 0 requires `Category:` and `Owners:` (with an email address, SHOULD), so the draft
+    uses those, with no email yet. ZIP 0 names the privacy section "Privacy Implications",
+    so the draft uses that name instead of "Privacy Considerations".
