@@ -316,6 +316,7 @@ def run(args, directory, services):
     reports = {who: net.status(who, wallet) for who in COSIGNERS}
     assert all(r["phase"] == "active" for r in reports.values()), reports
     policy_id, = {r["policy_id"] for r in reports.values()}
+    devtool_id, = {r["devtool_policy_id"] for r in reports.values()}
     ok(f"three concurrent processes set up a 2-of-3 wallet in {time.monotonic() - began:.0f} s")
 
     unsaved = net.cosign("Alice", "address", "--wallet", wallet, check=False)
@@ -326,9 +327,10 @@ def run(args, directory, services):
         for who in COSIGNERS
     }
     assert address.startswith("turegtest1"), address
-    # devtool itself has the policy, under the ID that Cosign hashed.
+    # devtool itself has the policy, under its own ID of the same bytes. The
+    # protocol's policy hash is ZIP 48's, which devtool does not print yet.
     for who in COSIGNERS:
-        assert policy_id in net.devtool(who, "bonsai", "multisig", "list").stdout
+        assert devtool_id in net.devtool(who, "bonsai", "multisig", "list").stdout
     ok("all three show the same address")
 
     # --- Funding: an ordinary payment by Alice's devtool wallet, as in devtool's test.

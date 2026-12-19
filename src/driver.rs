@@ -12,7 +12,7 @@ use crate::encryption::{decrypt, encrypt};
 use crate::frame::Frame;
 use crate::identity::Identity;
 use crate::message::{Kind, ProposalId, RefuseReason, Status};
-use crate::multisig::{Devtool, Multisig};
+use crate::multisig::{Devtool, DevtoolId, Multisig};
 use crate::session::{NotUsable, Phase, PolicyId, Session};
 use crate::store::{write_private, Held, Home};
 
@@ -250,8 +250,10 @@ impl Wallet<'_> {
     /// policy; then this cosigner signs the policy hash.
     fn acknowledge(&mut self, multisig: &impl Multisig) -> Result<()> {
         let path = self.file("unacknowledged.policy")?;
-        write_private(&path, self.session.policy().context("no policy")?)?;
-        let id = self.session.policy_id().context("no policy")?;
+        let policy = self.session.policy().context("no policy")?;
+        write_private(&path, policy)?;
+        // devtool reports its own ID of the policy, not the protocol's hash.
+        let id = DevtoolId::of(policy);
         let checked = match multisig.check(&path) {
             Ok(checked) => checked,
             Err(e) => {
@@ -294,7 +296,8 @@ impl Wallet<'_> {
     }
 
     fn accept(&mut self, multisig: &impl Multisig) -> Result<()> {
-        let (policy, id) = self.session.acknowledged_policy()?;
+        let (policy, _) = self.session.acknowledged_policy()?;
+        let id = DevtoolId::of(policy);
         let path = self.file("acknowledged.policy")?;
         write_private(&path, policy)?;
         let terms = &self.session.terms;

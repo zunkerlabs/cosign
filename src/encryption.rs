@@ -67,8 +67,6 @@ const KEY_LABEL: &[u8] = b"zunker-cosign/v3/frame-key";
 const BIND_PERSONAL: &[u8; 16] = b"ZCosignKemBind_3";
 /// The personalization of the hash of a KEM key.
 const KEM_KEY_PERSONAL: &[u8; 16] = b"ZCosignKemKey__3";
-/// The signature context of a KEM key on a card.
-pub(crate) const KEM_KEY_CONTEXT: &[u8] = b"zunker-cosign/v3/kem-key";
 
 /// A KEM public key, as it is on a card. Every value of this type passed
 /// [`KemPublicKey::from_bytes`].
@@ -284,18 +282,13 @@ pub enum DecryptError {
 /// of its KEM key.
 fn bound_bytes(
     version: u8,
-    network: Network,
+    network: u8,
     recipient: &Fingerprint,
     kem_key_hash: &[u8; 32],
 ) -> [u8; BOUND_LEN] {
     let mut out = [0u8; BOUND_LEN];
     let mut at = 0;
-    for part in [
-        &MAGIC[..],
-        &[version, network.to_byte()],
-        &recipient.0,
-        kem_key_hash,
-    ] {
+    for part in [&MAGIC[..], &[version, network], &recipient.0, kem_key_hash] {
         out[at..at + part.len()].copy_from_slice(part);
         at += part.len();
     }
@@ -338,7 +331,7 @@ fn hkdf_sha256(salt: &[u8; 32], ikm: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; 4
 fn derive(
     ss: &[u8; 32],
     ct: &[u8],
-    network: Network,
+    network: u8,
     recipient: &Fingerprint,
     recipient_key: &[u8],
 ) -> Option<Zeroizing<[u8; 44]>> {
@@ -396,7 +389,7 @@ pub(crate) fn encrypt_at(to: &Card, frame: &[u8], now: u64) -> Result<Vec<u8>, E
 fn seal(
     ss: &[u8; 32],
     ct: &[u8; KEM_CIPHERTEXT_LEN],
-    network: Network,
+    network: u8,
     recipient: &Fingerprint,
     recipient_key: &KemPublicKey,
     frame: &[u8],
@@ -430,18 +423,14 @@ pub fn decrypt(me: &Identity, network: Network, bytes: &[u8]) -> Result<Vec<u8>,
     if let Some(rest) = bytes.strip_prefix(&PLAIN_MAGIC) {
         // Versions 1 and 2 sent signed frames without this layer.
         return Err(match rest.first() {
-            Some(&v) if v < VERSION => DecryptError::OldVersion(v),
+            Some(&v @ (1 | 2)) => DecryptError::OldVersion(v),
             _ => DecryptError::Malformed,
         });
     }
     let rest = bytes.strip_prefix(&MAGIC).ok_or(DecryptError::Malformed)?;
-    let version = *rest.first().ok_or(DecryptError::Malformed)?;
-    if version != VERSION {
-        return Err(if version < VERSION {
-            DecryptError::OldVersion(version)
-        } else {
-            DecryptError::Malformed
-        });
+    if rest.first() != Some(&VERSION) {
+        // No version but this one ever used this magic.
+        return Err(DecryptError::Malformed);
     }
     if bytes.len() <= OVERHEAD || bytes.len() > crate::frame::MAX_SEALED {
         return Err(DecryptError::Malformed);
@@ -451,15 +440,15 @@ pub fn decrypt(me: &Identity, network: Network, bytes: &[u8]) -> Result<Vec<u8>,
     let fingerprint = me.card().fingerprint();
     let key = me.kem().public_key();
     let ss = me.kem().decapsulate(ct);
-    let okm =
-        derive(&ss, ct, network, &fingerprint, key.as_bytes()).ok_or(DecryptError::Malformed)?;
+    let okm = derive(&ss, ct, network.to_byte(), &fingerprint, key.as_bytes())
+        .ok_or(DecryptError::Malformed)?;
     let (aead, nonce) = aead_of(&okm);
     let frame = aead
         .decrypt((&nonce).into(), Payload { msg: sealed, aad })
         .map_err(|_| DecryptError::Decrypt)?;
     // The signed header inside must name exactly what the key was bound to.
     let inner = Frame::parse(&frame).ok_or(DecryptError::Mismatch)?;
-    let mine = bound_bytes(VERSION, network, &fingerprint, &key.hash());
+    let mine = bound_bytes(VERSION, network.to_byte(), &fingerprint, &key.hash());
     if bound_of_header(&inner.header, &key.hash()) != mine {
         return Err(DecryptError::Mismatch);
     }
@@ -475,6 +464,8 @@ mod tests {
     use ml_kem::{EncapsulationKey, MlKem768};
 
     const NET: Network = Network::Regtest;
+    /// Its byte on the wire: Testnet and regtest share it (ZIP 48).
+    const NB: u8 = 1;
 
     /// A signed frame from `from` to `to`.
     fn frame_on(from: &Identity, to: &Identity, seq: u64, network: Network) -> Vec<u8> {
@@ -512,11 +503,8 @@ mod tests {
         assert_eq!((OVERHEAD, crate::frame::CHUNK_LEN), (1141, 257_395));
         assert_eq!(decrypt(&bob, NET, &sealed), Ok(plain.clone()));
         assert_eq!(decrypt(&carol, NET, &sealed), Err(DecryptError::Decrypt));
-        // Bound to the network too.
-        assert_eq!(
-            decrypt(&bob, Network::Test, &sealed),
-            Err(DecryptError::Decrypt)
-        );
+        // Testnet and regtest share a network byte (ZIP 48).
+        assert_eq!(decrypt(&bob, Network::Test, &sealed), Ok(plain.clone()));
         // Every encryption is a fresh encapsulation.
         let again = encrypt(bob.card(), &plain).unwrap();
         assert_ne!(again[PREFIX_LEN..], sealed[PREFIX_LEN..]);
@@ -606,30 +594,29 @@ mod tests {
         let forged = seal(
             &ss,
             &ct,
-            NET,
+            NB,
             &carol.card().fingerprint(),
             carol.card().kem_key(),
             &to_bob,
         );
         assert_eq!(decrypt(&carol, NET, &forged), Err(DecryptError::Mismatch));
-        // A frame signed for Testnet, encrypted for regtest.
-        let on_test = frame_on(&alice, &bob, 1, Network::Test);
+        // A frame encrypted under another network byte (0, Mainnet).
         let (ct, ss) = bob.card().kem_key().encapsulate().unwrap();
         let forged = seal(
             &ss,
             &ct,
-            NET,
+            0,
             &bob.card().fingerprint(),
             bob.card().kem_key(),
-            &on_test,
+            &to_bob,
         );
-        assert_eq!(decrypt(&bob, NET, &forged), Err(DecryptError::Mismatch));
+        assert_eq!(decrypt(&bob, NET, &forged), Err(DecryptError::Decrypt));
         // Something that is not a frame of this version at all.
         let (ct, ss) = bob.card().kem_key().encapsulate().unwrap();
         let junk = seal(
             &ss,
             &ct,
-            NET,
+            NB,
             &bob.card().fingerprint(),
             bob.card().kem_key(),
             b"not a frame",
@@ -644,16 +631,16 @@ mod tests {
         let [alice, bob, carol] = three();
         let h = Frame::parse(&frame(&alice, &bob, 1)).unwrap().header;
         let kh = bob.kem().public_key().hash();
-        let mine = bound_bytes(VERSION, NET, &bob.card().fingerprint(), &kh);
+        let mine = bound_bytes(VERSION, NB, &bob.card().fingerprint(), &kh);
         assert_eq!(bound_of_header(&h, &kh), mine);
         assert_ne!(bound_of_header(&h, &carol.kem().public_key().hash()), mine);
         let mut other = h.clone();
-        other.network = Network::Test;
+        other.network = 0;
         assert_ne!(bound_of_header(&other, &kh), mine);
         let mut other = h.clone();
         other.recipient = carol.card().fingerprint();
         assert_ne!(bound_of_header(&other, &kh), mine);
-        assert_ne!(bound_bytes(2, NET, &bob.card().fingerprint(), &kh), mine);
+        assert_ne!(bound_bytes(2, NB, &bob.card().fingerprint(), &kh), mine);
     }
 
     /// `derive` refuses inputs of the wrong length, so that the hashes it
@@ -664,15 +651,17 @@ mod tests {
         let pk = sk.public_key().as_bytes();
         let fp = Fingerprint([1; 32]);
         let ct = [7u8; KEM_CIPHERTEXT_LEN];
-        assert!(derive(&[0; 32], &ct, NET, &fp, pk).is_some());
+        assert!(derive(&[0; 32], &ct, NB, &fp, pk).is_some());
+        // The network byte is bound.
+        assert_ne!(
+            derive(&[0; 32], &ct, 0, &fp, pk).unwrap()[..],
+            derive(&[0; 32], &ct, NB, &fp, pk).unwrap()[..]
+        );
         for n in [0, KEM_CIPHERTEXT_LEN - 1, KEM_CIPHERTEXT_LEN + 1] {
-            assert!(derive(&[0; 32], &vec![7; n], NET, &fp, pk).is_none(), "{n}");
+            assert!(derive(&[0; 32], &vec![7; n], NB, &fp, pk).is_none(), "{n}");
         }
         for n in [0, KEM_PUBLIC_KEY_LEN - 1, KEM_PUBLIC_KEY_LEN + 1] {
-            assert!(
-                derive(&[0; 32], &ct, NET, &fp, &vec![1; n]).is_none(),
-                "{n}"
-            );
+            assert!(derive(&[0; 32], &ct, NB, &fp, &vec![1; n]).is_none(), "{n}");
         }
     }
 
@@ -723,20 +712,30 @@ mod tests {
             *ss_x.as_bytes(),
             <[u8; 32]>::try_from(&ss_m[..]).unwrap(),
         ] {
-            let forged = seal(&ss, &ct, NET, &fp, key, &plain);
+            let forged = seal(&ss, &ct, NB, &fp, key, &plain);
             assert_eq!(decrypt(&bob, NET, &forged), Err(DecryptError::Decrypt));
         }
         let both = one_half(&ss_m, ss_x.as_bytes());
-        let honest = seal(&both, &ct, NET, &fp, key, &plain);
+        let honest = seal(&both, &ct, NB, &fp, key, &plain);
         assert_eq!(decrypt(&bob, NET, &honest), Ok(plain.clone()));
-        // Version 2 sent the signed frame itself; an encrypted frame with
-        // version 2 does not exist, and is refused the same way.
-        let mut v2 = plain.clone();
-        v2[4] = 2;
-        assert_eq!(decrypt(&bob, NET, &v2), Err(DecryptError::OldVersion(2)));
-        let mut v2 = sealed.clone();
-        v2[4] = 2;
-        assert_eq!(decrypt(&bob, NET, &v2), Err(DecryptError::OldVersion(2)));
+        // SPEC.md 5.1, step 1. Versions 1 and 2 sent the signed frame itself
+        // ("ZCSG"), and are named. No other version of "ZCSG" or "ZCSE" exists:
+        // those are malformed.
+        for v in [1, 2] {
+            let mut old = plain.clone();
+            old[4] = v;
+            assert_eq!(decrypt(&bob, NET, &old), Err(DecryptError::OldVersion(v)));
+        }
+        for v in [0, 4, 255] {
+            let mut other = plain.clone();
+            other[4] = v;
+            assert_eq!(decrypt(&bob, NET, &other), Err(DecryptError::Malformed));
+        }
+        for v in [0, 1, 2, 4, 255] {
+            let mut other = sealed.clone();
+            other[4] = v;
+            assert_eq!(decrypt(&bob, NET, &other), Err(DecryptError::Malformed));
+        }
         assert!(DecryptError::OldVersion(2)
             .to_string()
             .contains("wire version 2"));
@@ -1001,10 +1000,7 @@ mod tests {
         let ct: [u8; KEM_CIPHERTEXT_LEN] = hex_of(&v, "ct").try_into().unwrap();
         let pk = KemPublicKey::from_bytes(&hex_of(&v, "kem_key")).unwrap();
         let fp = Fingerprint(hex_of(&v, "recipient").try_into().unwrap());
-        let network = match v["network"].as_u64().unwrap() {
-            1 => Network::Test,
-            _ => Network::Regtest,
-        };
+        let network = u8::try_from(v["network"].as_u64().unwrap()).unwrap();
         assert_eq!(pk.hash()[..], hex_of(&v, "kem_key_hash"));
         assert_eq!(hash(BIND_PERSONAL, &[&ct])[..], hex_of(&v, "salt"));
         let okm = derive(&ss, &ct, network, &fp, pk.as_bytes()).unwrap();

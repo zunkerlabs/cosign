@@ -145,7 +145,7 @@ async fn main() -> Result<()> {
                     &identity,
                     to,
                     Kind::PolicyProposal,
-                    PolicyId::of(&evil),
+                    PolicyId::of(&evil).context("the policy has no ZIP 48 hash")?,
                     0,
                     &evil,
                 )?;
@@ -163,7 +163,7 @@ async fn main() -> Result<()> {
                 }
                 let batch = own.1.clone();
                 let evil = policy(&w, &all)?;
-                let id = PolicyId::of(&evil);
+                let id = PolicyId::of(&evil).context("the policy has no ZIP 48 hash")?;
                 w.session
                     .send(&identity, to, Kind::KeyBatch, PolicyId::NONE, 0, &batch)?;
                 w.session

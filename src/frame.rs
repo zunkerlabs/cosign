@@ -43,30 +43,26 @@ pub enum Network {
 }
 
 impl Network {
-    /// The network byte, as devtool's `ZPQM` messages encode it.
+    /// The network byte on the wire, as ZIP 48 Revision 1 encodes it: 1 for
+    /// Testnet and for regtest alike. Mainnet would be 0; this version has no
+    /// Mainnet.
     pub fn to_byte(self) -> u8 {
         match self {
-            Network::Test => 1,
-            Network::Regtest => 2,
-        }
-    }
-
-    fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            1 => Some(Network::Test),
-            2 => Some(Network::Regtest),
-            _ => None,
+            Network::Test | Network::Regtest => TESTNET_BYTE,
         }
     }
 }
+
+/// The only network byte of this version: Testnet and regtest (ZIP 48).
+pub const TESTNET_BYTE: u8 = 1;
 
 /// The signed fields in front of the payload bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
     /// What the message is.
     pub kind: Kind,
-    /// The wallet's network.
-    pub network: Network,
+    /// The wallet's network byte: [`TESTNET_BYTE`], the only one.
+    pub network: u8,
     /// The setup this message belongs to.
     pub session: SessionId,
     /// The policy it is bound to; all zero while the sender has none.
@@ -115,7 +111,7 @@ impl<'a> Frame<'a> {
         }
         let header = Header {
             kind: Kind::from_byte(r.u8()?)?,
-            network: Network::from_byte(r.u8()?)?,
+            network: Some(r.u8()?).filter(|b| *b == TESTNET_BYTE)?,
             session: SessionId(r.array()?),
             policy: PolicyId(r.array()?),
             sender: Fingerprint(r.array()?),

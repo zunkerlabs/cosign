@@ -8,17 +8,18 @@
 //! over exactly those bytes under the stated context.
 
 use serde_json::Value;
-use zunker_cosign::channel::PAYLOAD_TYPE;
 use zunker_cosign::composite::SIGNATURE_LEN;
 use zunker_cosign::encryption::OVERHEAD;
-use zunker_cosign::frame::{seal, Envelope, Frame, Network, CHUNK_LEN, MAX_PAYLOAD, MAX_SEALED};
+use zunker_cosign::frame::{
+    seal, Envelope, Frame, Network, CHUNK_LEN, MAX_PAYLOAD, MAX_SEALED, TESTNET_BYTE,
+};
 use zunker_cosign::identity::Identity;
 use zunker_cosign::message::{
     encode_signed_copy, BatchDigest, Evidence, Kind, PolicyAck, ProposalId, Ready, Refuse,
     RefuseReason, Status,
 };
-use zunker_cosign::multisig::DEVTOOL_COMMIT;
 use zunker_cosign::session::{PolicyId, SessionId, Terms};
+use zunker_cosign::zip48;
 
 fn load(name: &str) -> Value {
     let path = format!("{}/tests/vectors/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -102,12 +103,12 @@ fn constants() {
     assert_eq!(num(&c["max_sealed"]), MAX_SEALED as u64);
     assert_eq!(num(&c["chunk_len"]), CHUNK_LEN as u64);
     assert_eq!(num(&c["max_payload"]), MAX_PAYLOAD as u64);
-    assert_eq!(num(&c["payload_type"]), u64::from(PAYLOAD_TYPE));
-    assert_eq!(c["devtool_commit"].as_str().unwrap(), DEVTOOL_COMMIT);
+    assert_eq!(num(&c["network_byte"]), u64::from(TESTNET_BYTE));
+    assert_eq!(Network::Regtest.to_byte(), TESTNET_BYTE);
 }
 
 #[test]
-fn fingerprints_and_kem_statements() {
+fn fingerprints_and_card_statements() {
     let f = fixture();
     for (card, want) in [f.alice.card(), f.bob.card()]
         .into_iter()
@@ -122,11 +123,11 @@ fn fingerprints_and_kem_statements() {
         assert_eq!(card.kem_key().hash(), h32(&want["kem_key_hash"]));
         // The card's own signature covers exactly the vector's statement.
         let json: Value = serde_json::from_str(&card.to_json()).unwrap();
-        let signature = hex(&json["kem_signature"]);
-        let statement = hex(&want["kem_statement"]);
+        let signature = hex(&json["signature"]);
+        let statement = hex(&want["card_statement"]);
         assert!(card
             .key()
-            .verify(b"zunker-cosign/v3/kem-key", &statement, &signature));
+            .verify(b"zunker-cosign/v3/card", &statement, &signature));
         assert!(!card
             .key()
             .verify(b"zunker-cosign/v3/frame", &statement, &signature));
@@ -241,8 +242,12 @@ fn message_hashes_and_encodings() {
         .map(h32)
         .collect();
     assert_eq!(digests.iter().map(|d| d.0).collect::<Vec<_>>(), want);
-    let policy = PolicyId::of(&hex(&m["policy"]));
+    // devtool's ZPQM policy, re-encoded as ZIP 48's Z48P and hashed as ZIP 48 says.
+    let zpqm = hex(&m["policy"]);
+    assert_eq!(zip48::z48p_of_zpqm(&zpqm).unwrap(), hex(&m["policy_z48p"]));
+    let policy = PolicyId::of(&zpqm).unwrap();
     assert_eq!(policy.0, h32(&m["policy_hash"]));
+    assert_eq!(PolicyId::of(&hex(&m["policy_z48p"])), Some(policy));
 
     // PolicyAck: layout, context and signed statement.
     let ack = PolicyAck::sign(&f.alice, session, policy, digests.clone()).unwrap();

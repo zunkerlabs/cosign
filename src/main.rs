@@ -11,7 +11,7 @@ use zunker_cosign::channel::{PostArgs, PostChannel};
 use zunker_cosign::driver::{show_policy, Round, Wallet};
 use zunker_cosign::frame::Network;
 use zunker_cosign::identity::{Card, Fingerprint};
-use zunker_cosign::multisig::{pin_devtool, Devtool, DevtoolConfig};
+use zunker_cosign::multisig::{pin_devtool, Devtool, DevtoolConfig, DevtoolId};
 use zunker_cosign::session::{Phase, Session, Terms};
 use zunker_cosign::store::Home;
 
@@ -592,6 +592,7 @@ fn report(s: &Session) -> serde_json::Value {
         "session": s.terms.id(),
         "phase": s.phase(),
         "policy_id": s.policy_id(),
+        "devtool_policy_id": s.policy().map(|p| DevtoolId::of(p).to_string()),
         "refused": s.refused(),
         "cosigners": s.terms.roster.iter().map(|c| {
             let who = c.fingerprint();
@@ -631,6 +632,9 @@ fn show(w: &Wallet<'_>, held: zunker_cosign::store::Held) -> Result<()> {
         println!("  {why}");
     }
     println!("Policy ID: {}", show_policy(s.policy_id()));
+    if let Some(policy) = s.policy() {
+        println!("  (devtool's own ID of it: {})", DevtoolId::of(policy));
+    }
     for c in &s.terms.roster {
         let who = c.fingerprint();
         let (batch, ack) = s.received(&who);

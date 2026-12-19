@@ -16,6 +16,7 @@
 //! - [`channel`]: frames over Zunker Post.
 //! - [`store`]: what is kept on disk.
 //! - [`driver`]: the steps that the commands run.
+//! - [`zip48`]: ZIP 48's policy hash of the policies that Cosign carries.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -31,3 +32,4 @@ pub mod multisig;
 pub mod session;
 pub mod store;
 mod wire;
+pub mod zip48;

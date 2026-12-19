@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::channel::PAYLOAD_TYPE;
 use crate::composite::{OsRandomFailed, SIGNATURE_LEN};
 use crate::frame::{payload_hash, seal, Envelope, Frame, Network, SealError, MAX_PAYLOAD};
 use crate::identity::{valid_name, Card, Fingerprint, Identity};
@@ -17,7 +16,7 @@ use crate::message::{
     decode_signed_copy, encode_signed_copy, BatchDigest, Evidence, Kind, PolicyAck, ProposalId,
     Ready, Refuse, RefuseReason, Status, MAX_EVIDENCE, MAX_TEXT,
 };
-use crate::multisig::{DevtoolConfig, DEVTOOL_COMMIT};
+use crate::multisig::{batch_is_for, DevtoolConfig};
 use crate::wire::{hash, hex_bytes, id32};
 
 id32! {
@@ -34,10 +33,11 @@ impl PolicyId {
     /// What a message carries while its sender has no policy yet.
     pub const NONE: PolicyId = PolicyId([0; 32]);
 
-    /// The ID of the policy with the binary encoding `policy`: devtool's
-    /// `Policy::id`, BLAKE2b-256 with its personalization.
-    pub fn of(policy: &[u8]) -> Self {
-        PolicyId(hash(b"ZcashPQMultisigP", &[policy]))
+    /// ZIP 48's Wallet policy hash of `policy` (`Z48P`, or devtool's `ZPQM`
+    /// re-encoded as `Z48P`): see [`crate::zip48`]. `None` if `policy` is
+    /// neither.
+    pub fn of(policy: &[u8]) -> Option<Self> {
+        crate::zip48::policy_hash(policy).map(PolicyId)
     }
 }
 
@@ -159,14 +159,12 @@ impl Terms {
         Ok(self)
     }
 
-    /// The session ID. It also covers the Post payload type and the pinned
-    /// devtool commit, so that incompatible builds are in different sessions
-    /// from the start.
+    /// The session ID. It covers only what the cosigners agreed on: nothing
+    /// of the transport or of this implementation.
     pub fn id(&self) -> SessionId {
         let name = self.name.as_bytes();
         let len = |n: usize| u8::try_from(n).expect("checked: at most 32");
         let code = hex::decode(&self.code).expect("checked: hexadecimal");
-        let devtool = hex::decode(DEVTOOL_COMMIT).expect("a constant commit ID");
         let fingerprints: Vec<u8> = self.roster.iter().flat_map(|c| c.fingerprint().0).collect();
         SessionId(hash(
             b"ZCosignSession_3",
@@ -175,8 +173,6 @@ impl Terms {
                 name,
                 &[self.required, len(self.roster.len())],
                 &self.keys.to_le_bytes(),
-                &PAYLOAD_TYPE.to_le_bytes(),
-                &devtool,
                 &fingerprints,
                 &self.coordinator.0,
                 &code,
@@ -442,20 +438,6 @@ pub struct Session {
     rejections: Vec<String>,
 }
 
-/// The key batch's name, if `bytes` is a devtool key batch (`ZPQM`, version 1,
-/// type 2) for `network`.
-fn batch_name(bytes: &[u8], network: Network) -> Option<&str> {
-    let rest = bytes.strip_prefix(b"ZPQM\x01\x02")?;
-    let (&net, rest) = rest.split_first()?;
-    // A name is a CompactSize length, one byte below 0xFD, and 1 to 32 bytes.
-    let (&len, rest) = rest.split_first()?;
-    let len = usize::from(len);
-    if net != network.to_byte() || !(1..=32).contains(&len) {
-        return None;
-    }
-    std::str::from_utf8(rest.get(..len)?).ok()
-}
-
 /// The largest payload of a message of `kind` in a wallet of `n` cosigners.
 fn max_total(kind: Kind, n: usize) -> usize {
     let ack = 32 + 32 * n + SIGNATURE_LEN;
@@ -551,7 +533,7 @@ impl Session {
     fn accept_frame(&mut self, bytes: &[u8]) -> Result<Option<Kind>, Reject> {
         let frame = Frame::parse(bytes).ok_or(Reject::Malformed)?;
         let h = &frame.header;
-        if h.network != self.terms.network {
+        if h.network != self.terms.network.to_byte() {
             return Err(Reject::OtherNetwork);
         }
         if h.session != self.terms.id() {
@@ -726,7 +708,7 @@ impl Session {
             Kind::KeyBatch => {
                 let raw = raw.ok_or_else(bad)?;
                 let card = self.terms.card(&from).ok_or_else(bad)?;
-                if batch_name(&payload, self.terms.network) != Some(card.name()) {
+                if !batch_is_for(&payload, self.terms.network, card.name()) {
                     self.refuse(
                         RefuseReason::InvalidBatch,
                         Some(from),
@@ -748,7 +730,7 @@ impl Session {
                 if from != self.terms.coordinator {
                     return Err(Reject::NotCoordinator(name));
                 }
-                if PolicyId::of(&payload) != policy {
+                if PolicyId::of(&payload) != Some(policy) {
                     return Err(bad());
                 }
                 self.pool_frame(raw.ok_or_else(bad)?);
@@ -809,6 +791,10 @@ impl Session {
                 }
             }
             Kind::Refuse => {
+                // A refusal bound to a policy must be bound to this one.
+                if policy != PolicyId::NONE {
+                    self.same_policy(policy, &name)?;
+                }
                 let refuse = Refuse::decode(&payload, n).ok_or_else(bad)?;
                 if refuse
                     .accused
@@ -903,7 +889,7 @@ impl Session {
                 .is_some_and(|c| ready.verify(c, session, &self.terms.roster)),
             Evidence::Frame(raw) => Frame::parse(raw).is_some_and(|f| {
                 matches!(f.header.kind, Kind::KeyBatch | Kind::PolicyProposal)
-                    && f.header.network == self.terms.network
+                    && f.header.network == self.terms.network.to_byte()
                     && f.header.session == session
                     && single(&f).is_some()
                     && self
@@ -995,7 +981,7 @@ impl Session {
             for ack in acks {
                 let contradicts = match kind {
                     Kind::KeyBatch => ack.batches.get(index) != Some(&BatchDigest::of(payload)),
-                    Kind::PolicyProposal => ack.policy != PolicyId::of(payload),
+                    Kind::PolicyProposal => PolicyId::of(payload) != Some(ack.policy),
                     _ => false,
                 };
                 if contradicts {
@@ -1087,7 +1073,7 @@ impl Session {
     pub fn set_own_batch(&mut self, batch: Vec<u8>) -> bool {
         let own_name = self.terms.card(&self.me).map(|c| c.name().to_owned());
         if self.own_batch.is_some()
-            || batch_name(&batch, self.terms.network).map(str::to_owned) != own_name
+            || !own_name.is_some_and(|n| batch_is_for(&batch, self.terms.network, &n))
         {
             return false;
         }
@@ -1127,7 +1113,7 @@ impl Session {
 
     /// The ID of the verified policy.
     pub fn policy_id(&self) -> Option<PolicyId> {
-        self.policy().map(PolicyId::of)
+        self.policy().and_then(PolicyId::of)
     }
 
     /// The coordinator's policy frame, as evidence.
@@ -1175,7 +1161,11 @@ impl Session {
             self.refuse(RefuseReason::PolicyMismatch, None, evidence, String::new());
             return false;
         }
-        let id = PolicyId::of(&rebuilt);
+        let Some(id) = PolicyId::of(&rebuilt) else {
+            let detail = "the policy has no ZIP 48 encoding".to_owned();
+            self.refuse(RefuseReason::BatchesUnusable, None, Vec::new(), detail);
+            return false;
+        };
         self.policy = Some(Blob(rebuilt));
         let stray: BTreeSet<Fingerprint> = (self.proposals.iter().map(|p| (p.policy, p.from)))
             .chain(self.copies.iter().map(|c| (c.policy, c.from)))
@@ -1277,7 +1267,7 @@ impl Session {
         let (Some(policy), Some(digests)) = (self.policy(), self.digests()) else {
             return Err(NotUsable::NoPolicy);
         };
-        let id = PolicyId::of(policy);
+        let id = PolicyId::of(policy).ok_or(NotUsable::NoPolicy)?;
         let mine = self
             .batches
             .get(&self.me)
@@ -1471,8 +1461,10 @@ impl Session {
         created: u64,
         payload: &[u8],
     ) -> Result<(), SealError> {
+        // A refusal is not bound to a policy: it often concerns one that its
+        // receiver does not hold, and its evidence is bound to the session.
         let policy = match kind {
-            Kind::KeyBatch => PolicyId::NONE,
+            Kind::KeyBatch | Kind::Refuse => PolicyId::NONE,
             _ => self.policy_id().unwrap_or(PolicyId::NONE),
         };
         for to in self.others() {

@@ -1,6 +1,6 @@
     ZIP: Unassigned
     Title: Authenticated Cosigner Channel for ZIP 48 Threshold Wallets
-    Owners: Jatin Sahijwani
+    Owners: Jatin Sahijwani <EMAIL>
     Status: Draft
     Category: Informational
     Created: 2026-12-19
@@ -23,15 +23,20 @@ to be interpreted as defined in ZIP 48 Revision 1 [^zip-0048].
 The terms below are to be interpreted as follows:
 
 Identity
-:   A cosigner's long-term channel keys: a signing key, a KEM key and a
-    transport key. None of them is a wallet key, and none of them can spend.
+:   A cosigner's long-term channel keys: a signing key, a KEM key and,
+    depending on the transport, a transport key. None of them is a wallet key,
+    and none of them can spend.
 
 Card
 :   The public half of an identity, which a cosigner gives to the others.
 
 Fingerprint
-:   A 32-byte hash of a card's name, signing key and transport address. People
-    compare it out of band, once.
+:   A 32-byte hash of a card's signing key. People compare it out of band,
+    once.
+
+Transport address
+:   Opaque bytes that tell a transport where to deliver sealed frames to a
+    cosigner.
 
 Coordinator
 :   The cosigner that sends the policy. It has no other privilege.
@@ -62,7 +67,8 @@ requires each cosigner to send its key batch over a channel that
 authenticates the sender. It does not specify such a channel.
 
 This ZIP describes one. Each cosigner has a long-term identity, which the
-others verify once by comparing a fingerprint out of band. Every message is
+others verify once by comparing the fingerprint of its signing key out of
+band. Every message is
 signed with a hybrid ML-DSA-65 and Ed25519 signature (RFC 10073), and
 encrypted to its recipient with the hybrid X-Wing KEM (X25519 and
 ML-KEM-768). Both stay secure while either of their components does.
@@ -76,7 +82,7 @@ statements can be proven to have done so, to every other cosigner.
 The channel is transport-agnostic. It needs only a way to deliver opaque byte
 strings. Zunker Post over Tor is described as one example transport.
 
-A relay learns which mailbox receives how many sealed frames, of what size,
+A relay learns which transport address receives how many sealed frames, of what size,
 and when. It learns no wallet, policy, sender or content. There is no forward
 secrecy yet.
 
@@ -138,7 +144,7 @@ these problems, independently of any one transport or implementation.
 # Non-requirements
 
 * Forward secrecy. It is planned for a later version (see [Versioning]).
-* Hiding from a relay which mailbox receives traffic, or how much.
+* Hiding from a relay which transport address receives traffic, or how much.
 * Rotation or revocation of identities.
 * Guaranteed delivery. A relay can withhold messages. The protocol detects
   gaps, but cannot force delivery.
@@ -186,7 +192,7 @@ Every hash and signature in this protocol has its own label.
 |-------|------|----------|
 | `"ZCSG"` | magic | A signed frame |
 | `"ZCSE"` | magic | A sealed frame |
-| `"ZCosignIdentity1"` | BLAKE2b personalization | `fingerprint` |
+| `"ZCosignIdentity3"` | BLAKE2b personalization | `fingerprint` |
 | `"ZCosignKemKey__3"` | BLAKE2b personalization | `kem_key_hash` |
 | `"ZCosignSession_3"` | BLAKE2b personalization | `session` |
 | `"ZCosignPayload_1"` | BLAKE2b personalization | `payload_hash` |
@@ -194,8 +200,8 @@ Every hash and signature in this protocol has its own label.
 | `"ZCosignKeyBatch1"` | BLAKE2b personalization | `batch_digest` |
 | `"ZCosignProposal1"` | BLAKE2b personalization | `proposal_id` |
 | `"ZCosignAckList_3"` | BLAKE2b personalization | Ready `transcript` |
-| `"ZcashPQMultisigP"` | BLAKE2b personalization | `policy_hash` |
-| `"zunker-cosign/v3/kem-key"` | signature context | KEM key statement |
+| `"ZcashZIP48Policy"` | BLAKE2b personalization | `policy_hash` (ZIP 48) |
+| `"zunker-cosign/v3/card"` | signature context | Card statement |
 | `"zunker-cosign/v3/frame"` | signature context | Frame |
 | `"zunker-cosign/v3/policy-ack"` | signature context | PolicyAck |
 | `"zunker-cosign/v3/ready"` | signature context | Ready |
@@ -203,12 +209,14 @@ Every hash and signature in this protocol has its own label.
 
 `"ZCosignKemKey__3"` has two underscores.
 
-An implementation MUST NOT use these labels for any other purpose.
+An implementation MUST NOT use these labels for any other purpose, except
+`"ZcashZIP48Policy"`, which is ZIP 48's.
 
 ## Networks
 
-The network byte is 1 for Testnet and 2 for regtest. This version defines no
-value for Mainnet. An implementation MUST reject any other value.
+The network byte is ZIP 48's network value: 1 for Testnet and for regtest.
+0 is Mainnet, which this version does not support. An implementation MUST
+reject any value but 1.
 
 ## Hybrid signatures
 
@@ -248,9 +256,9 @@ An identity has three keys, generated for this purpose alone:
 * A **signing key** of the composite scheme above.
 * A **KEM key** for X-Wing [^xwing]: a 32-byte seed. Its public key is
   `pk_M[1184] || pk_X[32]`, the ML-KEM-768 [^FIPS203] and X25519 halves.
-* A **transport key**, defined by the transport. It gives the cosigner a
-  *transport address*: an ASCII string where others deliver sealed frames to
-  it. It is used to receive only.
+* A **transport key**, if the transport needs one. It gives the cosigner a
+  *transport address*: 1 to 1024 bytes, opaque to this protocol, where others
+  deliver sealed frames to it. It is used to receive only.
 
 ### Card
 
@@ -261,27 +269,25 @@ A card is a JSON object with exactly these fields:
 | `format` | string | `"zunker-cosign-card-2"` |
 | `name` | string | The cosigner's name |
 | `signing_key` | string | The signing public key, 1984 bytes in hexadecimal |
-| `mailbox` | string | The transport address |
+| `transport_address` | string | The transport address, in hexadecimal |
 | `kem_key` | string | The KEM public key, 1216 bytes in hexadecimal |
-| `kem_epoch` | integer | The KEM key's epoch, an unsigned 32-bit integer; 0 in this version |
+| `kem_epoch` | integer | The KEM key's epoch, an unsigned 32-bit integer; MUST be 0 in this version |
 | `kem_not_after` | integer | The last Unix time, in seconds, at which frames may be encrypted to the KEM key; an unsigned 64-bit integer |
-| `kem_signature` | string | The KEM key statement's signature, 3373 bytes in hexadecimal |
+| `signature` | string | The card statement's signature, 3373 bytes in hexadecimal |
 
-A reader MUST reject a card with unknown fields, and a card whose `format`
-differs.
+`format` is `"zunker-cosign-card-3"`. A reader MUST reject a card with
+unknown fields, and a card whose `format` differs.
 
 A name is 1 to 32 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `-` and
-space. It starts with a letter or a digit, and does not end with a space. A
-wallet name follows the same rules.
+space. It starts with a letter or a digit, and does not end with a space. It
+is a display label. The card's signature covers it; the fingerprint does not.
+A wallet name follows the same rules.
 
 ### Fingerprint
 
 ```
-fingerprint = H_"ZCosignIdentity1"(len(name)[1] || name || signing_key[1984] || mailbox)
+fingerprint = H_"ZCosignIdentity3"(signing_key[1984])
 ```
-
-`name` and `mailbox` are the ASCII bytes of the card's strings. `mailbox` is
-last, so it needs no length.
 
 A fingerprint is displayed as eight groups of eight hexadecimal characters,
 separated by `-`.
@@ -291,22 +297,26 @@ fingerprint, in full, with one that the cosigner gave over a channel where
 the two recognize each other. A wallet MUST NOT compare a shortened
 fingerprint.
 
-### KEM key statement
+### Card statement
 
 ```
-kem_key_hash  = H_"ZCosignKemKey__3"(kem_key[1216])
-kem_statement = fingerprint || kem_key_hash || kem_epoch[4] || kem_not_after[8]
-kem_signature = Sign(signing_key, "zunker-cosign/v3/kem-key", kem_statement)
+kem_key_hash   = H_"ZCosignKemKey__3"(kem_key[1216])
+card_statement = fingerprint || len(name)[1] || name
+                 || len(transport_address)[2] || transport_address
+                 || kem_key_hash || kem_epoch[4] || kem_not_after[8]
+signature      = Sign(signing_key, "zunker-cosign/v3/card", card_statement)
 ```
 
-A new identity signs its KEM key with epoch 0 and an expiry two years
-(63072000 seconds) after its creation.
+`name` is the name's ASCII bytes. A new identity signs its card with KEM
+epoch 0 and an expiry two years (63072000 seconds) after its creation.
 
 Wherever it reads or creates a card, an implementation MUST reject it if:
 
 * `signing_key` is not a valid composite public key;
+* `signature` does not verify over `card_statement`;
+* `kem_epoch` is not 0, with an error that says so;
+* the transport address is empty or longer than 1024 bytes;
 * `kem_key` is not 1216 bytes;
-* `kem_signature` does not verify over `kem_statement`;
 * the ML-KEM half fails the encapsulation key check of FIPS 203, section 7.2:
   some 12-bit coefficient of $\hat{t}$ is not below $q = 3329$;
 * every coefficient of $\hat{t}$ is zero;
@@ -314,6 +324,9 @@ Wherever it reads or creates a card, an implementation MUST reject it if:
   secret scalar is all zero.
 
 A sender MUST NOT encrypt to a KEM key after its `kem_not_after`.
+
+A transport MAY put further rules on transport addresses. The example
+transport requires a Testnet Unified Address with an Orchard receiver.
 
 ## Session
 
@@ -331,17 +344,17 @@ The *roster order* is the order of the fingerprints, sorted as byte strings.
 
 ```
 session = H_"ZCosignSession_3"(network[1] || len(name)[1] || name || k[1] || n[1] || keys[4]
-            || transport_tag[2] || tool_id[20]
             || fingerprint_1 || ... || fingerprint_n || coordinator_fingerprint || code[16])
 ```
 
+* `network` is 1 (see [Networks]).
 * `name` is the wallet's name.
-* `transport_tag` identifies the transport binding. For the example transport
-  it is `0x5A43`, encoded `43 5a`.
-* `tool_id` identifies the build of the policy tool whose encoding the policy
-  uses. For the reference implementation it is the zcash-devtool commit
-  `8bb1378341765f2f0c88499a0b35581f24c905c1`, as 20 bytes.
 * The fingerprints are in roster order.
+
+Nothing of the transport or of the implementation is in the session. An
+implementation MAY add its own requirements, such as a pinned build of its
+wallet tool, as an implementation-defined binding. Such a binding is local,
+and this ZIP does not require one.
 
 Each cosigner MUST compute `session` from what its own user stated. Cosigners
 who disagree on anything in it are in different sessions, and reject each
@@ -356,7 +369,7 @@ offset  size
      0     4  magic         "ZCSG"
      4     1  version       3
      5     1  kind          (see Message types)
-     6     1  network
+     6     1  network       1
      7    32  session
     39    32  policy        the policy hash, or 32 zero bytes
     71    32  sender        fingerprint
@@ -436,8 +449,10 @@ KEM key of another length before it hashes anything.
 
 A receiver:
 
-1. rejects a payload that starts with `"ZCSG"`, which is an unencrypted frame
-   of an earlier version, and a sealed frame whose version byte is not 3;
+1. rejects a payload that starts with `"ZCSG"`, an unencrypted frame. If its
+   version byte is 1 or 2, the error SHOULD name that version; otherwise the
+   payload is malformed. It rejects a payload that starts with `"ZCSE"` and
+   whose version byte is not 3 as malformed, since no other version exists;
 2. rejects a payload of 1141 bytes or fewer, or of more than `MAX_SEALED`;
 3. decapsulates `ct` with its own KEM key, derives the key and nonce from its
    own network, fingerprint and KEM key, and rejects the payload if the tag
@@ -471,22 +486,23 @@ message of kinds 2 to 7 whose `policy` field is zero.
 ### Hashes
 
 ```
-policy_hash  = H_"ZcashPQMultisigP"(policy)
+policy_hash  = H_"ZcashZIP48Policy"(Z48P encoding of the policy)
 batch_digest = H_"ZCosignKeyBatch1"(key batch)
 proposal_id  = H_"ZCosignProposal1"(PCZT)
 ```
 
-The policy and the key batch are byte strings, hashed exactly as they were
-sent. In this version they use zcash-devtool's provisional binary encoding,
-`ZPQM` version 1 (see [Open issues]). `policy_hash` is the policy ID that
-zcash-devtool prints.
+`policy_hash` is ZIP 48's Wallet policy hash [^zip-0048], over the policy's
+complete `Z48P` encoding. Key batches, policies and PCZTs are carried as
+opaque byte strings, exactly as they were sent. `batch_digest` and
+`proposal_id` hash those bytes. An implementation whose wallet tool writes
+another encoding of the same policy MUST compute `policy_hash` over the `Z48P`
+encoding of that policy (see [Open issues]). A receiver MUST reject a
+PolicyProposal whose policy has no `Z48P` encoding.
 
 ### KeyBatch
 
-The payload MUST be a key batch in the encoding of the session's policy tool,
-for the wallet's network. For `ZPQM` version 1, it starts with
-`"ZPQM" || 0x01 || 0x02 || network[1] || len(name)[1] || name`, and `name`
-MUST be the sender's name on its card.
+The payload is a ZIP 48 key batch. This protocol puts no rule on its
+content. The wallet implementation validates it, as ZIP 48 requires.
 
 ### PolicyProposal
 
@@ -549,10 +565,16 @@ exactly for the reasons that name a cosigner.
 | 1 | Equivocation: `accused` signed two contradicting statements | yes |
 | 2 | PolicyMismatch: the coordinator's policy is not the policy of the batches | no |
 | 3 | AckMismatch: `accused` acknowledged other batches or another policy | yes |
-| 4 | InvalidBatch: `accused` sent a key batch of another name, type or network | yes |
+| 4 | InvalidBatch: the wallet implementation rejected the key batch of `accused` | yes |
 | 5 | BatchesUnusable: the policy tool makes no policy of the batches | no |
 | 6 | OwnKeysMissing: the sender's own keys are not in the policy | no |
-| 7 | DevtoolDisagrees: the policy tool reads another policy hash or threshold | no |
+| 7 | DevtoolDisagrees: the wallet implementation reads another policy or threshold | no |
+
+A sender SHOULD set the `policy` field of a Refuse to zero. A refusal often
+concerns a policy that its receiver does not hold, and its evidence is bound
+to the session. A receiver that holds a policy MUST reject a Refuse whose
+`policy` field is neither zero nor that policy. A receiver with no policy yet
+cannot compare, and treats the field as it does for a PcztProposal.
 
 A Refuse carries at most 8 pieces of evidence. Each piece is
 `type[1] || length[4] || body`, with these types:
@@ -606,7 +628,10 @@ A receiver MUST accept a frame only if, in this order:
 8. a new message fits in the receiver's storage limits;
 9. when all chunks have arrived, they hash to `payload_hash`;
 10. the payload decodes, with no bytes left over, and its `policy` field
-    follows [Message types].
+    follows [Message types]. This applies to every payload that this protocol
+    defines: PolicyAck, Ready, Refuse, Status, and the `proposal_id` of a
+    SignedCopy. Key batches, policies and PCZTs are ZIP 48 and ZIP 374
+    objects. The wallet implementation validates them.
 
 A rejected frame MUST NOT change any other state. The one exception is that
 its signed content may be evidence of equivocation.
@@ -722,7 +747,8 @@ it signed, that it holds it.
 A receiver SHOULD hold frames of a session it has not joined only if a
 cosigner whose card it already has signed them, and only up to a fixed
 number per sender and per session. The reference implementation holds 64 per
-sender and 256 per session.
+sender and 256 per session. A sealed frame bound to another network byte
+fails to decrypt, and is dropped.
 
 ### Example transport: Zunker Post over Tor
 
@@ -730,7 +756,7 @@ In the reference implementation, each sealed frame is the payload of one
 Zunker Post Envelope, with payload type `0x5A43` (provisional) and an expiry
 of 30 days. It is sent as a first Envelope to the Contact Mailbox of the
 recipient's transport address, which is a Testnet Unified Address with an
-Orchard receiver. Post encrypts it once more, end to end to that address,
+Orchard receiver, as ASCII bytes. Post encrypts it once more, end to end to that address,
 with classical key agreement. It pads it to 2048, 32768 or 262144 bytes, and
 carries it over a Tor circuit of its own. `MAX_SEALED` is the largest Post
 payload: the 262144-byte size class minus its 44-byte header.
@@ -759,12 +785,19 @@ pass it to another cosigner as if it were addressed there: the signed header
 still names the first recipient. Signing first also lets a frame be shown as
 evidence to others, without its encryption.
 
-## Why the fingerprint does not cover the KEM key
+## Why the fingerprint covers the signing key alone
 
 People compare a fingerprint once. Forward secrecy needs KEM keys that change
-often. If the fingerprint covered the KEM key, every change would need a new
-comparison, and in practice nobody would make it. The identity signs the KEM
-key instead, with an epoch and an expiry.
+often, and a transport address may change too. If the fingerprint covered
+either, every change would need a new comparison, and in practice nobody
+would make it. The identity signs everything else on its card instead: the
+name, the transport address, and the KEM key with an epoch and an expiry.
+
+## Why the session holds nothing of the transport or the implementation
+
+Two independent implementations, or one implementation over two transports,
+can then share a session. Differences between wallet tools surface later, as
+a refusal with evidence, instead of as silence.
 
 ## Why hybrid schemes
 
@@ -773,6 +806,13 @@ implementations are young. Ed25519 and X25519 are well studied but fall to a
 quantum computer. A hybrid holds while either component holds. Both hybrids
 used here are specified by others (RFC 10073 and the X-Wing draft), so this
 ZIP invents no combiner.
+
+## Why ZIP 48 objects are opaque
+
+The channel authenticates who sent a key batch or a policy. ZIP 48 already
+says how a wallet validates them. Validating them twice, in two places that
+could disagree, adds no security. The policy hash is the one exception,
+because acknowledgements sign it.
 
 ## Why not Bonsai for the channel
 
@@ -855,6 +895,13 @@ pass the NIST ACVP vectors, the RFC 10073 vectors and the X-Wing draft
 vectors. `x-wing`'s deterministic encapsulation is outside its semver promise,
 so the crate is pinned exactly. The protocol itself has not been reviewed.
 
+## Cards under one fingerprint
+
+A cosigner can sign two cards, with different names, transport addresses or
+KEM keys, and give them to different people. This misleads only about that
+cosigner: its displayed name, where its own messages go, and who can read
+messages to it. Every message is still signed under the one compared key.
+
 ## Other limits
 
 * Identities and KEM keys cannot be rotated or revoked. A lost identity needs
@@ -869,7 +916,8 @@ so the crate is pinned exactly. The protocol itself has not been reviewed.
 * Each cosigner's transport address is fixed. A relay can link all traffic to
   it, across wallets.
 * A card links a cosigner's name, signing key and transport address. Anyone
-  who obtains a card can recognize that cosigner's identity in another wallet.
+  who obtains a card can recognize that cosigner's identity in another wallet,
+  by its fingerprint alone.
 * Anyone with the cards can check a frame or an acknowledgement. Evidence in
   a Refuse shows other cosigners what one cosigner signed. This is intended.
 * The channel carries key batches and policies, which have the privacy
@@ -897,7 +945,7 @@ The reference implementation's repository has these known-answer vectors in
 | `nist-acvp-mlkem768.json` | ML-KEM-768 |
 | `xwing-draft.json` | X-Wing, from the draft |
 | `cosign-frame-key.json` | The layer above X-Wing: salt, info, HKDF output and a sealed frame |
-| `cosign-encoding.json` | Labels, fingerprints, KEM key statements, session, frames, chunk splits and every message encoding |
+| `cosign-encoding.json` | Labels, fingerprints, card statements, session, the `ZPQM` to `Z48P` re-encoding and ZIP 48 policy hash, frames, chunk splits and every message encoding |
 
 `cosign-frame-key.json` and `cosign-encoding.json` were computed by
 independent Python implementations (`cosign-frame-key.py` and
@@ -909,18 +957,21 @@ covers, with its context.
 Selected values from `cosign-encoding.json`:
 
 ```
-Alice fingerprint  db35e948794f18a172115fba314ff9019219fc4c9761b179e7ee7332409a33a8
-Bob fingerprint    d0a5598dbeeac12cc1548f072c2861ede529defeacf5f5581387649a274d3c73
-Alice kem_key_hash 31d09fe0775d3902a8cd723aa9ec4daf28e09a8fc965b7975404882bd3e00f4b
+Alice fingerprint  15db78e2976f043f03cf4c76f96b8feb5a67b010a3439b9551933c215f5df5f0
+Bob fingerprint    9fe50734773e6f3bd7c00bcaceafc93a3ed4898aa0ea2c8ae05f7ab1cdc6f4db
+Alice kem_key_hash 0575653c13f068ebc7ffa14fe1135ed9f07b30390d8b03dc2488e6c057668cd6
 
-session            ed9e778e28b67420f80be8d18ea27635eccb8caefbb8182fc9f9d674a7491d87
-  network 1, name "Vector wallet", k 2, n 2, keys 3, transport_tag 0x5A43,
-  tool_id 8bb1378341765f2f0c88499a0b35581f24c905c1, coordinator Alice,
+session            ca10f0f8312a10681a5b3d4ff1c3b4ac02e0de6ed94438d617506370d8e39285
+  network 1, name "Vector wallet", k 2, n 2, keys 3, coordinator Alice,
   code a0a1a2a3a4a5a6a7a8a9aaabacadaeaf
 
-policy_hash        5c7c42d3a0c18f3e7b178ef18aa87db54593b43025de2b64619a96a32a1d00a6
-Ready transcript   92c9f0dbb8b430420795c272fee040b374355b4ed51ef578638a8b19c960cfec
+policy_hash        74d66bbbe5e0b6be0f006ffe58de8d5316327a04edc90503e18bbc23d1a15cbb
+Ready transcript   43c204fa4df3ee102726deeeb3900e2cfdd9c95194fb6da340e0ccec647dd50a
 ```
+
+The policy is ZIP 48's example "Encoded wallet policy on Testnet", written
+in zcash-devtool's `ZPQM` encoding. Its `Z48P` re-encoding is byte for byte
+ZIP 48's 223-byte example, and `policy_hash` is the hash that ZIP 48 gives.
 
 The header of a KeyBatch frame from Alice to Bob, with `seq` 1, `created`
 1766000100, and the 45-byte payload
@@ -928,10 +979,10 @@ The header of a KeyBatch frame from Alice to Bob, with `seq` 1, `created`
 
 ```
 5a435347 03 01 01
-ed9e778e28b67420f80be8d18ea27635eccb8caefbb8182fc9f9d674a7491d87
+ca10f0f8312a10681a5b3d4ff1c3b4ac02e0de6ed94438d617506370d8e39285
 0000000000000000000000000000000000000000000000000000000000000000
-db35e948794f18a172115fba314ff9019219fc4c9761b179e7ee7332409a33a8
-d0a5598dbeeac12cc1548f072c2861ede529defeacf5f5581387649a274d3c73
+15db78e2976f043f03cf4c76f96b8feb5a67b010a3439b9551933c215f5df5f0
+9fe50734773e6f3bd7c00bcaceafc93a3ed4898aa0ea2c8ae05f7ab1cdc6f4db
 0100000000000000 e405436900000000 0000 0100 2d000000
 118a24eed9ec8542b08337feef76896cb23a84294d575bc7ccf3141f21f86991
 ```
@@ -959,17 +1010,13 @@ key || nonce 184c9f938fb13faf8f08e0a9d99d9ecff4e8c228b4732ac59287936bd8879560
 
 # Open issues
 
-* This version hashes zcash-devtool's provisional `ZPQM` encodings, with the
-  personalization `ZcashPQMultisigP`. ZIP 48 Revision 1 now specifies `Z48B`
-  batches and `Z48P` policies, hashed with `ZcashZIP48Policy`. `Z48B` has no
-  name field, so the KeyBatch name check has no equivalent there. A later
-  version should move to the ZIP 48 encodings.
-* ZIP 48 uses network value 1 for both Testnet and regtest. This protocol
-  uses 2 for regtest.
-* The session hash covers a transport tag and a policy tool build. A registry
-  for both is needed for independent implementations.
-* Mainnet has no network value yet.
-* The Post payload type `0x5A43` is provisional until Post has a registry.
+* zcash-devtool, at its main branch, still writes its provisional `ZPQM`
+  encoding of key batches and policies, not ZIP 48's `Z48B` and `Z48P`. The
+  reference implementation therefore re-encodes each `ZPQM` policy as `Z48P`
+  to compute `policy_hash`, and its devtool binding checks the name inside a
+  `ZPQM` key batch against the sender's card, because devtool confirms
+  cosigners by that name. Both steps go away once devtool writes the ZIP 48
+  encodings.
 
 
 # References

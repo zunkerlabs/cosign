@@ -1,4 +1,5 @@
-# Independent implementation of the encodings and labels of SPEC.md sections 3 to 6, for the KAT.
+# Independent implementation of the encodings and labels of SPEC.md sections 3 to 6, for the KAT,
+# including the re-encoding of a devtool ZPQM policy as ZIP 48's Z48P for the policy hash.
 # python3 tests/vectors/cosign-encoding.py tests/vectors/cosign-encoding-inputs.json tests/vectors/cosign-encoding.json
 #
 # It reads only the public cards of two test identities. Signatures are randomized (ML-DSA is
@@ -26,8 +27,7 @@ CHUNK_LEN = MAX_FRAME - HEADER_LEN - SIGNATURE_LEN
 MAX_PAYLOAD = 1 << 20
 assert (SIGNATURE_LEN, HEADER_LEN, MAX_FRAME, CHUNK_LEN) == (3373, 191, 260959, 257395)
 
-PAYLOAD_TYPE = 0x5A43
-DEVTOOL_COMMIT = bytes.fromhex('8bb1378341765f2f0c88499a0b35581f24c905c1')
+NETWORK = 1                                       # ZIP 48: Testnet and regtest
 KINDS = {'KeyBatch': 1, 'PolicyProposal': 2, 'PolicyAck': 3, 'PcztProposal': 4,
          'SignedCopy': 5, 'Status': 6, 'Ready': 7, 'Refuse': 8}
 
@@ -35,7 +35,7 @@ LABELS = [
     # (bytes, where it is used)
     (b'ZCSG', 'magic of a signed frame'),
     (b'ZCSE', 'magic of an encrypted frame'),
-    (b'ZCosignIdentity1', 'BLAKE2b-256 personalization: fingerprint'),
+    (b'ZCosignIdentity3', 'BLAKE2b-256 personalization: fingerprint'),
     (b'ZCosignKemKey__3', 'BLAKE2b-256 personalization: kem_key_hash'),
     (b'ZCosignSession_3', 'BLAKE2b-256 personalization: session'),
     (b'ZCosignPayload_1', 'BLAKE2b-256 personalization: payload_hash'),
@@ -43,8 +43,8 @@ LABELS = [
     (b'ZCosignKeyBatch1', 'BLAKE2b-256 personalization: batch_digest'),
     (b'ZCosignProposal1', 'BLAKE2b-256 personalization: proposal_id'),
     (b'ZCosignAckList_3', 'BLAKE2b-256 personalization: Ready transcript'),
-    (b'ZcashPQMultisigP', 'BLAKE2b-256 personalization: policy hash (devtool ZPQM version 1)'),
-    (b'zunker-cosign/v3/kem-key', 'signature context: KEM key statement on a card'),
+    (b'ZcashZIP48Policy', 'BLAKE2b-256 personalization: policy hash (ZIP 48 Wallet policy hash over Z48P)'),
+    (b'zunker-cosign/v3/card', 'signature context: card statement'),
     (b'zunker-cosign/v3/frame', 'signature context: frame'),
     (b'zunker-cosign/v3/policy-ack', 'signature context: PolicyAck'),
     (b'zunker-cosign/v3/ready', 'signature context: Ready'),
@@ -54,10 +54,60 @@ LABELS = [
 ]
 
 def fingerprint(card):
-    name = card['name'].encode('ascii')
     key = bytes.fromhex(card['signing_key'])
-    assert 1 <= len(name) <= 32 and len(key) == 1984
-    return H(b'ZCosignIdentity1', u8(len(name)), name, key, card['mailbox'].encode('ascii'))
+    assert len(key) == 1984
+    return H(b'ZCosignIdentity3', key)
+
+def card_statement(card):
+    name = card['name'].encode('ascii')
+    address = bytes.fromhex(card['transport_address'])
+    assert 1 <= len(name) <= 32 and 1 <= len(address) <= 1024 and card['kem_epoch'] == 0
+    return (fingerprint(card) + u8(len(name)) + name + u16(len(address)) + address
+            + kem_key_hash(card) + u32(card['kem_epoch']) + u64(card['kem_not_after']))
+
+# ZIP 374 varint, and the re-encoding of a devtool ZPQM version 1 policy as ZIP 48's Z48P.
+def varint(n):
+    out = b''
+    while True:
+        b, n = n & 0x7f, n >> 7
+        if n == 0: return out + bytes([b])
+        out += bytes([b | 0x80])
+
+def compact_size(buf, at):
+    first = buf[at]
+    if first < 0xfd: return first, at + 1
+    size, low = {0xfd: (2, 0xfd), 0xfe: (4, 0x10000), 0xff: (8, 0x100000000)}[first]
+    value = int.from_bytes(buf[at + 1:at + 1 + size], 'little')
+    assert value >= low
+    return value, at + 1 + size
+
+def z48p_of_zpqm(p):
+    assert p[:6] == b'ZPQM\x01\x03'
+    network, coin = {0: (0, 133), 1: (1, 1), 2: (1, 1)}[p[6]]
+    n, at = compact_size(p, 7); at += n                       # wallet name
+    required, count = p[at], p[at + 1]; at += 2
+    assert 2 <= count <= 20 and 1 <= required <= count
+    out = b'Z48P' + u32(1) + bytes([network, 0, 1, required]) + varint(count)
+    for _ in range(count):
+        n, at = compact_size(p, at); at += n                  # cosigner name
+        seed, account = p[at:at + 32], int.from_bytes(p[at + 32:at + 36], 'little')
+        script, mode = int.from_bytes(p[at + 36:at + 40], 'little'), p[at + 40]
+        at += 41
+        assert script == 133273 and mode in (0, 1) and account < 1 << 31
+        keys, at = compact_size(p, at)
+        out += b'\x01' + seed + varint(48) + varint(5)
+        out += b''.join(varint(e) for e in [coin, account, 133273, 0, 0]) + bytes([1, mode])
+        out += varint(keys) + p[at:at + 40 * keys]
+        at += 40 * keys
+    assert at == len(p)
+    return out
+
+def zpqm_policy(network, wallet, required, cosigners):
+    out = b'ZPQM\x01\x03' + bytes([network, len(wallet)]) + wallet + bytes([required, len(cosigners)])
+    for name, seed, account, mode, keys in cosigners:
+        out += bytes([len(name)]) + name + seed + u32(account) + u32(133273) + bytes([mode, len(keys)])
+        out += b''.join(keys)
+    return out
 
 def kem_key_hash(card):
     key = bytes.fromhex(card['kem_key'])
@@ -84,7 +134,7 @@ def frames(kind, network, session, policy, sender, recipient, seq, created, payl
 
 inputs = json.load(open(sys.argv[1]))
 cards = [p['card'] for p in inputs['parties']]
-assert [c['format'] for c in cards] == ['zunker-cosign-card-2'] * 2
+assert [c['format'] for c in cards] == ['zunker-cosign-card-3'] * 2
 alice, bob = cards
 fp = {c['name']: fingerprint(c) for c in cards}
 roster = sorted(cards, key=fingerprint)
@@ -92,25 +142,30 @@ roster_fps = [fingerprint(c) for c in roster]
 
 card_out = []
 for c in cards:
-    statement = fingerprint(c) + kem_key_hash(c) + u32(c['kem_epoch']) + u64(c['kem_not_after'])
+    statement = card_statement(c)
     card_out.append({'name': c['name'], 'fingerprint': fingerprint(c).hex(),
                      'fingerprint_grouped': '-'.join(fingerprint(c).hex()[i:i + 8] for i in range(0, 64, 8)),
-                     'kem_key_hash': kem_key_hash(c).hex(), 'kem_statement': statement.hex()})
+                     'kem_key_hash': kem_key_hash(c).hex(), 'card_statement': statement.hex()})
 
 # Session (SPEC.md section 4).
-network, wallet, k, keys = 1, b'Vector wallet', 2, 3
+network, wallet, k, keys = NETWORK, b'Vector wallet', 2, 3
 code = bytes(range(0xa0, 0xb0))
 coordinator = fp['Alice']
 session_preimage = (u8(network) + u8(len(wallet)) + wallet + u8(k) + u8(len(roster)) + u32(keys)
-                    + u16(PAYLOAD_TYPE) + DEVTOOL_COMMIT + b''.join(roster_fps) + coordinator + code)
+                    + b''.join(roster_fps) + coordinator + code)
 session = H(b'ZCosignSession_3', session_preimage)
 
 # Messages (SPEC.md section 6). The batches and the policy are opaque here: only their hashes matter.
 batch = {'Alice': b'ZPQM\x01\x02\x01\x05Alice' + bytes(range(32)),
          'Bob': b'ZPQM\x01\x02\x01\x03Bob' + bytes(range(32, 64))}
 digests = [H(b'ZCosignKeyBatch1', batch[c['name']]) for c in roster]
-policy = b'ZPQM\x01\x01 an opaque policy for the vector'
-policy_hash = H(b'ZcashPQMultisigP', policy)
+# The policy: ZIP 48's "Encoded wallet policy on Testnet", as devtool would write it (ZPQM, regtest).
+policy = zpqm_policy(2, b'Wallet', 1, [(b'Alice', b'\x07' * 32, 3, 0, [b'\x03' * 40, b'\x02' * 40]),
+                                     (b'Bob', b'\x06' * 32, 3, 1, [b'\x01' * 40])])
+z48p = z48p_of_zpqm(policy)
+assert len(z48p) == 223
+policy_hash = H(b'ZcashZIP48Policy', z48p)
+assert policy_hash.hex() == '74d66bbbe5e0b6be0f006ffe58de8d5316327a04edc90503e18bbc23d1a15cbb'  # ZIP 48
 ack_statement = session + policy_hash + b''.join(digests)
 ack_unsigned = policy_hash + b''.join(digests)
 ack_len = 32 + 32 * len(roster) + SIGNATURE_LEN
@@ -146,8 +201,7 @@ json.dump({
                '*_statement and *_message are the exact bytes signed, under the given context.',
     'constants': {'header_len': HEADER_LEN, 'signature_len': SIGNATURE_LEN, 'encryption_overhead': OVERHEAD,
                   'max_sealed': MAX_SEALED, 'max_frame': MAX_FRAME, 'chunk_len': CHUNK_LEN,
-                  'max_payload': MAX_PAYLOAD, 'payload_type': PAYLOAD_TYPE,
-                  'devtool_commit': DEVTOOL_COMMIT.hex()},
+                  'max_payload': MAX_PAYLOAD, 'network_byte': NETWORK},
     'labels': [{'ascii': l.decode(), 'hex': l.hex(), 'use': use} for l, use in LABELS],
     'cards': card_out,
     'session': {'network': network, 'name': wallet.decode(), 'k': k, 'n': len(roster), 'keys': keys,
@@ -156,7 +210,7 @@ json.dump({
     'messages': {
         'batches': {n: b.hex() for n, b in batch.items()},
         'batch_digests': [d.hex() for d in digests],
-        'policy': policy.hex(), 'policy_hash': policy_hash.hex(),
+        'policy': policy.hex(), 'policy_z48p': z48p.hex(), 'policy_hash': policy_hash.hex(),
         'ack_context': 'zunker-cosign/v3/policy-ack', 'ack_statement': ack_statement.hex(),
         'ack_unsigned_prefix': ack_unsigned.hex(), 'ack_len': ack_len,
         'ready_context': 'zunker-cosign/v3/ready', 'transcript': transcript.hex(),

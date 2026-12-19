@@ -10,7 +10,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::session::PolicyId;
+use crate::frame::Network;
+use crate::wire::hash;
 
 /// Command-line arguments of mixed string types.
 macro_rules! args {
@@ -18,7 +19,8 @@ macro_rules! args {
 }
 
 /// The zcash-devtool commit that Cosign is built and tested against
-/// (`scripts/pins.sh`). It is part of every session ID.
+/// (`scripts/pins.sh`). A local requirement of this implementation: it is not
+/// part of the protocol, and not part of the session ID.
 pub const DEVTOOL_COMMIT: &str = "8bb1378341765f2f0c88499a0b35581f24c905c1";
 
 /// How to run devtool for one wallet.
@@ -94,11 +96,74 @@ pub fn pin_devtool(binary: &Path) -> Result<String> {
     Ok(actual)
 }
 
+/// devtool's own ID of a policy, which `check` prints and `accept` takes:
+/// BLAKE2b-256, personalization `ZcashPQMultisigP`, over the policy's `ZPQM`
+/// bytes. It is not the protocol's policy hash
+/// ([`crate::session::PolicyId`]), which is ZIP 48's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevtoolId(pub [u8; 32]);
+
+impl DevtoolId {
+    /// devtool's ID of `policy`.
+    pub fn of(policy: &[u8]) -> Self {
+        DevtoolId(hash(b"ZcashPQMultisigP", &[policy]))
+    }
+}
+
+impl std::fmt::Display for DevtoolId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
+}
+
+impl std::str::FromStr for DevtoolId {
+    type Err = String;
+
+    /// 64 hex characters; `-` and spaces between them are ignored.
+    fn from_str(s: &str) -> Result<Self, String> {
+        let digits: String = s.chars().filter(|c| *c != '-' && *c != ' ').collect();
+        hex::decode(digits)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .map(DevtoolId)
+            .ok_or_else(|| "expected 64 hexadecimal characters".to_owned())
+    }
+}
+
+/// devtool's network byte in its `ZPQM` messages.
+fn devtool_network(network: Network) -> u8 {
+    match network {
+        Network::Test => 1,
+        Network::Regtest => 2,
+    }
+}
+
+/// Whether `batch` is a devtool key batch (`ZPQM` version 1, type 2) for
+/// `network` whose name is `name`.
+///
+/// This is a check of this implementation's devtool binding, not of the
+/// protocol, which carries key batches as opaque ZIP 48 objects. devtool's
+/// `accept --confirmed` confirms each cosigner by the name in its batch, and
+/// Cosign confirms each by the name on its signed card, so the two must agree.
+pub fn batch_is_for(batch: &[u8], network: Network, name: &str) -> bool {
+    let Some(rest) = batch.strip_prefix(b"ZPQM\x01\x02") else {
+        return false;
+    };
+    // The network, then a name: a one-byte CompactSize length and 1 to 32 bytes.
+    let [net, len, rest @ ..] = rest else {
+        return false;
+    };
+    let len = usize::from(*len);
+    *net == devtool_network(network)
+        && (1..=32).contains(&len)
+        && rest.get(..len) == Some(name.as_bytes())
+}
+
 /// What `check` printed about a policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checked {
-    /// The policy ID.
-    pub id: PolicyId,
+    /// devtool's ID of the policy.
+    pub id: DevtoolId,
     /// Signatures required.
     pub required: usize,
     /// The number of cosigners.
@@ -118,7 +183,7 @@ pub trait Multisig {
     fn accept(
         &self,
         policy: &Path,
-        id: PolicyId,
+        id: DevtoolId,
         threshold: (u8, usize),
         confirmed: &[&str],
     ) -> Result<()>;
@@ -316,7 +381,7 @@ impl Multisig for Devtool {
     fn accept(
         &self,
         policy: &Path,
-        id: PolicyId,
+        id: DevtoolId,
         (k, n): (u8, usize),
         confirmed: &[&str],
     ) -> Result<()> {

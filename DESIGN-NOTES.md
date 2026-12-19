@@ -95,9 +95,9 @@ encrypted at rest first (Before Mainnet, below).
 
 ## ZIP 48 text
 
-1. **Specify the policy encoding and hash** (already open as zcash/zips#1578). Everything
-   here hangs on one 32-byte value. Cosign uses devtool's provisional `ZPQM` hash, and will
-   break when it changes.
+1. **The policy encoding and hash are now specified** (`Z48P`, `ZcashZIP48Policy`). Cosign's
+   policy hash is ZIP 48's. devtool still writes `ZPQM`, so Cosign re-encodes a devtool policy
+   as `Z48P` to hash it (`src/zip48.rs`); once devtool writes `Z48P`, that step goes away.
 2. **Fix the order of cosigners.** The ZIP lets the policy have any order. Cosign sorts by
    identity fingerprint, so that every cosigner can build the policy alone and compare
    bytes. If the ZIP sorted by (seed fingerprint, account), any wallet could do that.
@@ -113,6 +113,9 @@ The transport, the identities and the framing do not belong in ZIP 48.
 
 ## devtool
 
+0. **Write ZIP 48's `Z48B` and `Z48P`.** devtool at main still writes its provisional `ZPQM`
+   encoding and prints its own policy ID, not ZIP 48's policy hash. Cosign then carries the
+   ZIP 48 objects as they are, and needs no re-encoding and no name check of its own.
 1. **Machine-readable output.** Cosign reads `Policy ID: `, `Signatures required: ` and
    `Transaction ID: ` from text meant for people. A `--json` option would fix that.
 2. **`accept --confirmed` for a channel.** Cosign truthfully confirms all the others, but the

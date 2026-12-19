@@ -19,7 +19,7 @@ use zunker_cosign::message::{
     encode_signed_copy, BatchDigest, Evidence, Kind, PolicyAck, ProposalId, Ready, Refuse,
     RefuseReason, Status,
 };
-use zunker_cosign::multisig::{Checked, DevtoolConfig, Multisig};
+use zunker_cosign::multisig::{Checked, DevtoolConfig, DevtoolId, Multisig};
 use zunker_cosign::session::{
     NotUsable, Phase, PolicyId, Reject, Session, SessionId, Terms, TermsError, MAX_PARTIAL,
     MAX_PCZT, MAX_SENDER_BYTES, MAX_STORED_BYTES,
@@ -31,31 +31,45 @@ const NAMES: [&str; 3] = ["Alice", "Bob", "Carol"];
 
 // ---- A model of devtool ---------------------------------------------------
 
-/// Batches are devtool's header (type 2, regtest), the name and random bytes;
-/// a policy lists them.
+/// Batches and policies in devtool's `ZPQM` encoding (regtest), with random
+/// keys, so that the protocol's ZIP 48 policy hash applies to them.
 struct Model {
     own: RefCell<Vec<u8>>,
-    accepted: RefCell<Vec<PolicyId>>,
+    accepted: RefCell<Vec<DevtoolId>>,
 }
 
 fn model_batch(name: &str) -> Vec<u8> {
+    let mut seed = [0u8; 32];
     let mut keys = [0u8; 80];
+    getrandom::fill(&mut seed).unwrap();
     getrandom::fill(&mut keys).unwrap();
     [
         &b"ZPQM\x01\x02\x02"[..],
         &[name.len() as u8],
         name.as_bytes(),
+        &seed,
+        &0u32.to_le_bytes(),
+        &133_273u32.to_le_bytes(),
+        &[0],
+        &0u32.to_le_bytes(),
+        &[2],
         &keys,
     ]
     .concat()
 }
 
-fn model_policy(required: u8, batches: &[Vec<u8>]) -> Vec<u8> {
+/// A devtool policy of `batches`: each cosigner is its batch without the
+/// header and the start index.
+fn model_policy(name: &str, required: u8, batches: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"ZPQM\x01\x03\x02".to_vec();
+    out.push(name.len() as u8);
+    out.extend(name.as_bytes());
     out.extend([required, batches.len() as u8]);
     for b in batches {
-        out.push(b.len() as u8);
-        out.extend(b);
+        let rest = &b[7..];
+        let id_end = 1 + usize::from(rest[0]) + 32 + 4 + 4 + 1;
+        out.extend(&rest[..id_end]);
+        out.extend(&rest[id_end + 4..]);
     }
     out
 }
@@ -68,27 +82,29 @@ impl Multisig for Model {
         Ok(())
     }
 
-    fn create(&self, _: &str, required: u8, batches: &[PathBuf], out: &Path) -> Result<()> {
+    fn create(&self, name: &str, required: u8, batches: &[PathBuf], out: &Path) -> Result<()> {
         let batches: Vec<_> = batches.iter().map(|b| std::fs::read(b).unwrap()).collect();
-        std::fs::write(out, model_policy(required, &batches))?;
+        std::fs::write(out, model_policy(name, required, &batches))?;
         Ok(())
     }
 
     fn check(&self, policy: &Path) -> Result<Checked> {
         let bytes = std::fs::read(policy)?;
         let own = self.own.borrow();
-        if !bytes.windows(own.len()).any(|w| w == &own[..]) {
+        let keys = &own[own.len() - 80..];
+        if !bytes.windows(keys.len()).any(|w| w == keys) {
             bail!("own keys differ");
         }
+        let at = 8 + usize::from(bytes[7]);
         Ok(Checked {
-            id: PolicyId::of(&bytes),
-            required: bytes[7].into(),
-            cosigners: bytes[8].into(),
+            id: DevtoolId::of(&bytes),
+            required: bytes[at].into(),
+            cosigners: bytes[at + 1].into(),
         })
     }
 
-    fn accept(&self, p: &Path, id: PolicyId, t: (u8, usize), confirmed: &[&str]) -> Result<()> {
-        assert_eq!(PolicyId::of(&std::fs::read(p)?), id);
+    fn accept(&self, p: &Path, id: DevtoolId, t: (u8, usize), confirmed: &[&str]) -> Result<()> {
+        assert_eq!(DevtoolId::of(&std::fs::read(p)?), id);
         assert_eq!(confirmed.len(), t.1 - 1);
         self.accepted.borrow_mut().push(id);
         Ok(())
@@ -248,7 +264,7 @@ fn forge(
     body: &[u8],
 ) -> Vec<Vec<u8>> {
     let policy = match kind {
-        Kind::KeyBatch => PolicyId::NONE,
+        Kind::KeyBatch | Kind::Refuse => PolicyId::NONE,
         _ => s.policy_id().unwrap_or(PolicyId::NONE),
     };
     let envelope = Envelope {
@@ -315,7 +331,8 @@ async fn three_cosigners_set_up_over_a_post_server() {
         .collect();
     assert!(ids.iter().all(|id| *id == ids[0]));
     for party in &p {
-        assert_eq!(*party.model.accepted.borrow(), [ids[0]]);
+        let policy = party.wallet.session.policy().unwrap();
+        assert_eq!(*party.model.accepted.borrow(), [DevtoolId::of(policy)]);
         assert_eq!(party.wallet.session.rejections(), [] as [String; 0]);
         assert_eq!(party.wallet.session.missing(), []);
     }
@@ -408,7 +425,7 @@ fn propose_to(p: &[Party], net: &Net, to: usize, policy: &[u8]) {
         kind: Kind::PolicyProposal,
         network: Network::Regtest,
         session: alice.session.terms.id(),
-        policy: PolicyId::of(policy),
+        policy: PolicyId::of(policy).unwrap(),
         recipient: p[to].me(),
         seq: 2,
         created: 0,
@@ -430,7 +447,7 @@ async fn a_replaced_key_batch_is_refused_by_everyone() {
         .into_iter()
         .map(|(f, b)| if f == bob { model_batch("Bob") } else { b })
         .collect();
-    let evil = model_policy(2, &batches);
+    let evil = model_policy(&p[0].wallet.session.terms.name, 2, &batches);
     for i in [1, 2] {
         propose_to(&p, &net, i, &evil);
         p[i].round(&net).await;
@@ -455,7 +472,8 @@ async fn a_lower_threshold_is_refused() {
         .into_iter()
         .map(|(_, b)| b)
         .collect();
-    propose_to(&p, &net, 1, &model_policy(1, &batches));
+    let name = p[0].wallet.session.terms.name.clone();
+    propose_to(&p, &net, 1, &model_policy(&name, 1, &batches));
     p[1].round(&net).await;
     assert_eq!(p[1].phase(), Phase::Refused);
 }
@@ -483,7 +501,7 @@ async fn a_policy_that_differs_between_cosigners_is_refused() {
             .collect();
         let frames = forge(alice, &session, p[i].me(), Kind::KeyBatch, 1, &own);
         put_mail(&net, &p[i], frames);
-        propose_to(&p, &net, i, &model_policy(2, &batches));
+        propose_to(&p, &net, i, &model_policy(&session.terms.name, 2, &batches));
     }
     // Neither hears from the other before it acknowledged.
     let sent: Vec<Net> = [1, 2]
@@ -522,13 +540,14 @@ async fn a_policy_that_differs_between_cosigners_is_refused() {
 #[tokio::test]
 async fn only_the_coordinator_proposes_a_policy() {
     let (_, mut p) = batches_exchanged().await;
-    let policy = model_policy(2, &[]);
     let (bob, s, carol) = (p[1].wallet.identity, p[1].wallet.session.clone(), p[2].me());
+    let batches: Vec<_> = NAMES.iter().map(|n| model_batch(n)).collect();
+    let policy = model_policy(&s.terms.name, 2, &batches);
     let envelope = Envelope {
         kind: Kind::PolicyProposal,
         network: Network::Regtest,
         session: s.terms.id(),
-        policy: PolicyId::of(&policy),
+        policy: PolicyId::of(&policy).unwrap(),
         recipient: carol,
         seq: 9,
         created: 0,
@@ -690,13 +709,14 @@ async fn messages_bound_to_another_policy_are_rejected() {
         p[0].wallet.session.ingest(&frame),
         Err(Reject::BadBody(..))
     ));
-    // Testnet, not regtest.
-    envelope.network = Network::Test;
-    let frame = seal(bob, &envelope, b"pczt").unwrap().remove(0);
-    assert_eq!(
-        p[0].wallet.session.ingest(&frame),
-        Err(Reject::OtherNetwork)
-    );
+    // Testnet and regtest share network byte 1 (ZIP 48). Any other byte,
+    // 0 (Mainnet) among them, is not a frame of this version.
+    envelope.seq = 62;
+    let mut frame = seal(bob, &envelope, b"pczt").unwrap().remove(0);
+    for byte in [0, 2] {
+        frame[6] = byte;
+        assert_eq!(p[0].wallet.session.ingest(&frame), Err(Reject::Malformed));
+    }
 }
 
 #[tokio::test]
@@ -784,11 +804,15 @@ fn different_terms_give_different_sessions() {
     let mut reversed = base();
     reversed.roster.reverse();
     assert_eq!(reversed.checked().unwrap().id(), id);
-    let changes: [fn(&mut Terms); 6] = [
+    // Testnet and regtest share a network byte (ZIP 48), so they are not
+    // told apart here; the join code separates any two setups.
+    let mut on_test = base();
+    on_test.network = Network::Test;
+    assert_eq!(on_test.checked().unwrap().id(), id);
+    let changes: [fn(&mut Terms); 5] = [
         |t| t.name = "Treasurz".into(),
         |t| t.required = 3,
         |t| t.keys = 2,
-        |t| t.network = Network::Test,
         |t| t.code = "ac".repeat(16),
         |t| t.coordinator = t.roster[1].fingerprint(),
     ];
@@ -1024,7 +1048,8 @@ async fn honest_wallets_of_2_of_3_and_3_of_5_complete() {
             assert!(x.wallet.session.peer_refusals().is_empty());
             assert_eq!(x.wallet.session.rejections(), [] as [String; 0]);
             assert!(x.wallet.address_policy_file().is_ok());
-            assert_eq!(*x.model.accepted.borrow(), [ids[0]]);
+            let policy = x.wallet.session.policy().unwrap();
+            assert_eq!(*x.model.accepted.borrow(), [DevtoolId::of(policy)]);
         }
     }
 }
@@ -1366,4 +1391,96 @@ async fn flush_saves_what_it_delivered_before_an_encryption_error() {
     let delivered: Vec<_> = saved.outbox.iter().map(|o| (o.to, o.delivered)).collect();
     assert_eq!(delivered, [(bob, true), (carol, false)]);
     assert_eq!(net.0.borrow().values().map(Vec::len).sum::<usize>(), 1);
+}
+
+// ---- Limits and bindings of SPEC.md sections 4 and 6 -----------------------
+
+/// A Refuse is bound to no policy, or to the receiver's own.
+#[tokio::test]
+async fn a_refusal_bound_to_another_policy_is_rejected() {
+    let (_, mut p) = ready().await;
+    let (bob, s, alice) = (p[1].wallet.identity, p[1].wallet.session.clone(), p[0].me());
+    let own = p[0].wallet.session.policy_id().unwrap();
+    let refuse = Refuse {
+        reason: RefuseReason::PolicyMismatch,
+        accused: None,
+        evidence: vec![],
+    }
+    .encode();
+    let send = |policy: PolicyId, seq: u64| {
+        let envelope = Envelope {
+            kind: Kind::Refuse,
+            network: Network::Regtest,
+            session: s.terms.id(),
+            policy,
+            recipient: alice,
+            seq,
+            created: 0,
+        };
+        seal(bob, &envelope, &refuse).unwrap().remove(0)
+    };
+    let got = p[0].wallet.session.ingest(&send(PolicyId([9; 32]), 70));
+    assert_eq!(got, Err(Reject::OtherPolicy("Bob".into())));
+    assert!(p[0].wallet.session.peer_refusals().is_empty());
+    assert_eq!(
+        p[0].wallet.session.ingest(&send(own, 71)),
+        Ok(Some(Kind::Refuse))
+    );
+    assert_eq!(
+        p[0].wallet.session.ingest(&send(PolicyId::NONE, 72)),
+        Ok(Some(Kind::Refuse))
+    );
+    assert_eq!(p[0].wallet.session.peer_refusals().len(), 1);
+}
+
+/// Every kind has an exact largest payload, checked before anything is stored.
+#[tokio::test]
+async fn messages_over_the_size_of_their_kind_are_rejected() {
+    let (_, mut p) = ready().await;
+    let (bob, s, alice) = (p[1].wallet.identity, p[1].wallet.session.clone(), p[0].me());
+    let n = s.terms.roster.len();
+    let ack = 32 + 32 * n + 3373;
+    let limits = [
+        (Kind::PolicyAck, ack),
+        (Kind::Ready, 32 + n * ack + 3373),
+        (Kind::SignedCopy, 32 + MAX_PCZT),
+        (Kind::Status, 1 + 32 + 32 + 200),
+    ];
+    for (seq, (kind, max)) in (80..).zip(limits) {
+        let envelope = Envelope {
+            kind,
+            network: Network::Regtest,
+            session: s.terms.id(),
+            policy: s.policy_id().unwrap(),
+            recipient: alice,
+            seq,
+            created: 0,
+        };
+        let over = seal(bob, &envelope, &vec![b'a'; max + 1]).unwrap();
+        let got = p[0].wallet.session.ingest(&over[0]);
+        assert_eq!(got, Err(Reject::BadBody("Bob".into(), kind)), "{kind:?}");
+    }
+}
+
+#[test]
+fn thresholds_and_key_counts_are_bounded() {
+    let ids: Vec<_> = NAMES.iter().map(|n| identity(n)).collect();
+    let base = || terms(&ids, "Treasury", &"ab".repeat(16));
+    for (required, keys, err) in [
+        (0, 3, TermsError::Threshold(0, 3)),
+        (4, 3, TermsError::Threshold(4, 3)),
+        (2, 0, TermsError::Keys),
+        (2, 101, TermsError::Keys),
+    ] {
+        let mut t = base();
+        t.required = required;
+        t.keys = keys;
+        assert_eq!(t.checked().unwrap_err(), err);
+    }
+    for (required, keys) in [(1, 1), (3, 100)] {
+        let mut t = base();
+        t.required = required;
+        t.keys = keys;
+        assert!(t.checked().is_ok());
+    }
 }
