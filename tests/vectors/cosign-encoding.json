@@ -1,0 +1,233 @@
+{
+  "comment": "SPEC.md sections 3 to 6, computed by an independent Python implementation from the cards in tests/vectors/cosign-encoding-inputs.json. Signatures are randomized: *_statement and *_message are the exact bytes signed, under the given context.",
+  "constants": {
+    "header_len": 191,
+    "signature_len": 3373,
+    "encryption_overhead": 1141,
+    "max_sealed": 262100,
+    "max_frame": 260959,
+    "chunk_len": 257395,
+    "max_payload": 1048576,
+    "payload_type": 23107,
+    "devtool_commit": "8bb1378341765f2f0c88499a0b35581f24c905c1"
+  },
+  "labels": [
+    {
+      "ascii": "ZCSG",
+      "hex": "5a435347",
+      "use": "magic of a signed frame"
+    },
+    {
+      "ascii": "ZCSE",
+      "hex": "5a435345",
+      "use": "magic of an encrypted frame"
+    },
+    {
+      "ascii": "ZCosignIdentity1",
+      "hex": "5a436f7369676e4964656e7469747931",
+      "use": "BLAKE2b-256 personalization: fingerprint"
+    },
+    {
+      "ascii": "ZCosignKemKey__3",
+      "hex": "5a436f7369676e4b656d4b65795f5f33",
+      "use": "BLAKE2b-256 personalization: kem_key_hash"
+    },
+    {
+      "ascii": "ZCosignSession_3",
+      "hex": "5a436f7369676e53657373696f6e5f33",
+      "use": "BLAKE2b-256 personalization: session"
+    },
+    {
+      "ascii": "ZCosignPayload_1",
+      "hex": "5a436f7369676e5061796c6f61645f31",
+      "use": "BLAKE2b-256 personalization: payload_hash"
+    },
+    {
+      "ascii": "ZCosignKemBind_3",
+      "hex": "5a436f7369676e4b656d42696e645f33",
+      "use": "BLAKE2b-256 personalization: HKDF salt over the KEM ciphertext"
+    },
+    {
+      "ascii": "ZCosignKeyBatch1",
+      "hex": "5a436f7369676e4b6579426174636831",
+      "use": "BLAKE2b-256 personalization: batch_digest"
+    },
+    {
+      "ascii": "ZCosignProposal1",
+      "hex": "5a436f7369676e50726f706f73616c31",
+      "use": "BLAKE2b-256 personalization: proposal_id"
+    },
+    {
+      "ascii": "ZCosignAckList_3",
+      "hex": "5a436f7369676e41636b4c6973745f33",
+      "use": "BLAKE2b-256 personalization: Ready transcript"
+    },
+    {
+      "ascii": "ZcashPQMultisigP",
+      "hex": "5a6361736850514d756c746973696750",
+      "use": "BLAKE2b-256 personalization: policy hash (devtool ZPQM version 1)"
+    },
+    {
+      "ascii": "zunker-cosign/v3/kem-key",
+      "hex": "7a756e6b65722d636f7369676e2f76332f6b656d2d6b6579",
+      "use": "signature context: KEM key statement on a card"
+    },
+    {
+      "ascii": "zunker-cosign/v3/frame",
+      "hex": "7a756e6b65722d636f7369676e2f76332f6672616d65",
+      "use": "signature context: frame"
+    },
+    {
+      "ascii": "zunker-cosign/v3/policy-ack",
+      "hex": "7a756e6b65722d636f7369676e2f76332f706f6c6963792d61636b",
+      "use": "signature context: PolicyAck"
+    },
+    {
+      "ascii": "zunker-cosign/v3/ready",
+      "hex": "7a756e6b65722d636f7369676e2f76332f7265616479",
+      "use": "signature context: Ready"
+    },
+    {
+      "ascii": "zunker-cosign/v3/frame-key",
+      "hex": "7a756e6b65722d636f7369676e2f76332f6672616d652d6b6579",
+      "use": "HKDF-SHA-256 info prefix: frame key and nonce"
+    },
+    {
+      "ascii": "CompositeAlgorithmSignatures2025",
+      "hex": "436f6d706f73697465416c676f726974686d5369676e61747572657332303235",
+      "use": "RFC 10073 Prefix"
+    },
+    {
+      "ascii": "COMPSIG-MLDSA65-Ed25519-SHA512",
+      "hex": "434f4d505349472d4d4c44534136352d456432353531392d534841353132",
+      "use": "RFC 10073 Label, also the ML-DSA context"
+    }
+  ],
+  "cards": [
+    {
+      "name": "Alice",
+      "fingerprint": "db35e948794f18a172115fba314ff9019219fc4c9761b179e7ee7332409a33a8",
+      "fingerprint_grouped": "db35e948-794f18a1-72115fba-314ff901-9219fc4c-9761b179-e7ee7332-409a33a8",
+      "kem_key_hash": "31d09fe0775d3902a8cd723aa9ec4daf28e09a8fc965b7975404882bd3e00f4b",
+      "kem_statement": "db35e948794f18a172115fba314ff9019219fc4c9761b179e7ee7332409a33a831d09fe0775d3902a8cd723aa9ec4daf28e09a8fc965b7975404882bd3e00f4b00000000806c056d00000000"
+    },
+    {
+      "name": "Bob",
+      "fingerprint": "d0a5598dbeeac12cc1548f072c2861ede529defeacf5f5581387649a274d3c73",
+      "fingerprint_grouped": "d0a5598d-beeac12c-c1548f07-2c2861ed-e529defe-acf5f558-1387649a-274d3c73",
+      "kem_key_hash": "360e899d9f1f2563af01347fecfcae938990e13be0947ccdcbb9513d3a51abd4",
+      "kem_statement": "d0a5598dbeeac12cc1548f072c2861ede529defeacf5f5581387649a274d3c73360e899d9f1f2563af01347fecfcae938990e13be0947ccdcbb9513d3a51abd400000000806c056d00000000"
+    }
+  ],
+  "session": {
+    "network": 1,
+    "name": "Vector wallet",
+    "k": 2,
+    "n": 2,
+    "keys": 3,
+    "roster": [
+      "d0a5598dbeeac12cc1548f072c2861ede529defeacf5f5581387649a274d3c73",
+      "db35e948794f18a172115fba314ff9019219fc4c9761b179e7ee7332409a33a8"
+    ],
+    "coordinator": "db35e948794f18a172115fba314ff9019219fc4c9761b179e7ee7332409a33a8",
+    "code": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "preimage": "010d566563746f722077616c6c6574020203000000435a8bb1378341765f2f0c88499a0b35581f24c905c1d0a5598dbeeac12cc1548f072c2861ede529defeacf5f5581387649a274d3c73db35e948794f18a172115fba314ff9019219fc4c9761b179e7ee7332409a33a8db35e948794f18a172115fba314ff9019219fc4c9761b179e7ee7332409a33a8a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "session": "ed9e778e28b67420f80be8d18ea27635eccb8caefbb8182fc9f9d674a7491d87"
+  },
+  "messages": {
+    "batches": {
+      "Alice": "5a50514d01020105416c696365000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "Bob": "5a50514d01020103426f62202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+    },
+    "batch_digests": [
+      "dd85723d507977a7f2fa51cb2eca59ed952d9ad103f5895103dda08e708b8d44",
+      "48ab2b5a09b024ef7cdea139a31bc4106d4ab68913c73c307e9bcff2b13642f2"
+    ],
+    "policy": "5a50514d010120616e206f706171756520706f6c69637920666f722074686520766563746f72",
+    "policy_hash": "5c7c42d3a0c18f3e7b178ef18aa87db54593b43025de2b64619a96a32a1d00a6",
+    "ack_context": "zunker-cosign/v3/policy-ack",
+    "ack_statement": "ed9e778e28b67420f80be8d18ea27635eccb8caefbb8182fc9f9d674a7491d875c7c42d3a0c18f3e7b178ef18aa87db54593b43025de2b64619a96a32a1d00a6dd85723d507977a7f2fa51cb2eca59ed952d9ad103f5895103dda08e708b8d4448ab2b5a09b024ef7cdea139a31bc4106d4ab68913c73c307e9bcff2b13642f2",
+    "ack_unsigned_prefix": "5c7c42d3a0c18f3e7b178ef18aa87db54593b43025de2b64619a96a32a1d00a6dd85723d507977a7f2fa51cb2eca59ed952d9ad103f5895103dda08e708b8d4448ab2b5a09b024ef7cdea139a31bc4106d4ab68913c73c307e9bcff2b13642f2",
+    "ack_len": 3469,
+    "ready_context": "zunker-cosign/v3/ready",
+    "transcript": "92c9f0dbb8b430420795c272fee040b374355b4ed51ef578638a8b19c960cfec",
+    "ready_message": "ed9e778e28b67420f80be8d18ea27635eccb8caefbb8182fc9f9d674a7491d875c7c42d3a0c18f3e7b178ef18aa87db54593b43025de2b64619a96a32a1d00a692c9f0dbb8b430420795c272fee040b374355b4ed51ef578638a8b19c960cfec",
+    "ready_len": 10343,
+    "pczt": "50435a54000102030405060708090a0b0c0d0e0f",
+    "proposal_id": "e4efe79c6092fb1bc1878b93ea45673168022602ce02a33c86bf6a152d50f57b",
+    "txid": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "status": "03e4efe79c6092fb1bc1878b93ea45673168022602ce02a33c86bf6a152d50f57b404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "signed_copy": "e4efe79c6092fb1bc1878b93ea45673168022602ce02a33c86bf6a152d50f57b50435a54000102030405060708090a0b0c0d0e0f",
+    "refuse_policy_mismatch": "02000000000000000000000000000000000000000000000000000000000000000000",
+    "refuse_ack_mismatch": "03d0a5598dbeeac12cc1548f072c2861ede529defeacf5f5581387649a274d3c730101ad0d0000d0a5598dbeeac12cc1548f072c2861ede529defeacf5f5581387649a274d3c735c7c42d3a0c18f3e7b178ef18aa87db54593b43025de2b64619a96a32a1d00a6dd85723d507977a7f2fa51cb2eca59ed952d9ad103f5895103dda08e708b8d4448ab2b5a09b024ef7cdea139a31bc4106d4ab68913c73c307e9bcff2b13642f25a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "refuse_ack_mismatch_evidence_ack": "5c7c42d3a0c18f3e7b178ef18aa87db54593b43025de2b64619a96a32a1d00a6dd85723d507977a7f2fa51cb2eca59ed952d9ad103f5895103dda08e708b8d4448ab2b5a09b024ef7cdea139a31bc4106d4ab68913c73c307e9bcff2b13642f25a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+  },
+  "frames": {
+    "frame_context": "zunker-cosign/v3/frame",
+    "key_batch": {
+      "kind": 1,
+      "sender": "Alice",
+      "recipient": "Bob",
+      "seq": 1,
+      "created": 1766000100,
+      "policy": "0000000000000000000000000000000000000000000000000000000000000000",
+      "payload": "5a50514d01020105416c696365000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "signed": "5a435347030101ed9e778e28b67420f80be8d18ea27635eccb8caefbb8182fc9f9d674a7491d870000000000000000000000000000000000000000000000000000000000000000db35e948794f18a172115fba314ff9019219fc4c9761b179e7ee7332409a33a8d0a5598dbeeac12cc1548f072c2861ede529defeacf5f5581387649a274d3c730100000000000000e405436900000000000001002d000000118a24eed9ec8542b08337feef76896cb23a84294d575bc7ccf3141f21f869915a50514d01020105416c696365000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    "two_chunks": {
+      "kind": 4,
+      "sender": "Alice",
+      "recipient": "Bob",
+      "seq": 2,
+      "created": 1766000200,
+      "policy": "5c7c42d3a0c18f3e7b178ef18aa87db54593b43025de2b64619a96a32a1d00a6",
+      "payload": "bytes (i * 7 + 3) mod 256 for i in 0..257396",
+      "payload_hash": "9a008b182ae4168cc1851b3f194e1883dc90ccfe575769b226f0a5926817733e",
+      "headers": [
+        "5a435347030401ed9e778e28b67420f80be8d18ea27635eccb8caefbb8182fc9f9d674a7491d875c7c42d3a0c18f3e7b178ef18aa87db54593b43025de2b64619a96a32a1d00a6db35e948794f18a172115fba314ff9019219fc4c9761b179e7ee7332409a33a8d0a5598dbeeac12cc1548f072c2861ede529defeacf5f5581387649a274d3c73020000000000000048064369000000000000020074ed03009a008b182ae4168cc1851b3f194e1883dc90ccfe575769b226f0a5926817733e",
+        "5a435347030401ed9e778e28b67420f80be8d18ea27635eccb8caefbb8182fc9f9d674a7491d875c7c42d3a0c18f3e7b178ef18aa87db54593b43025de2b64619a96a32a1d00a6db35e948794f18a172115fba314ff9019219fc4c9761b179e7ee7332409a33a8d0a5598dbeeac12cc1548f072c2861ede529defeacf5f5581387649a274d3c73020000000000000048064369000000000100020074ed03009a008b182ae4168cc1851b3f194e1883dc90ccfe575769b226f0a5926817733e"
+      ],
+      "chunk_lens": [
+        257395,
+        1
+      ]
+    },
+    "splits": [
+      {
+        "total": 1,
+        "count": 1,
+        "last_chunk": 1
+      },
+      {
+        "total": 257394,
+        "count": 1,
+        "last_chunk": 257394
+      },
+      {
+        "total": 257395,
+        "count": 1,
+        "last_chunk": 257395
+      },
+      {
+        "total": 257396,
+        "count": 2,
+        "last_chunk": 1
+      },
+      {
+        "total": 514790,
+        "count": 2,
+        "last_chunk": 257395
+      },
+      {
+        "total": 514791,
+        "count": 3,
+        "last_chunk": 1
+      },
+      {
+        "total": 1048576,
+        "count": 5,
+        "last_chunk": 18996
+      }
+    ]
+  }
+}
