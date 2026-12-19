@@ -12,8 +12,8 @@ at `8e77e25`.
 | Unit tests | 25 of 25 pass, among them the RFC 10073 vectors, NIST ACVP ML-DSA-65 and ML-KEM-768, the X-Wing draft vectors through Cosign's own encapsulation, and the known answer of the frame-key layer |
 | Protocol tests (`tests/flow.rs`) | 30 of 30 pass, all over encrypted frames |
 | Regtest end to end (`tests/e2e_regtest.py`) | 12 of 12 checks pass; the setup of three concurrent processes took 52 s; spent as `f77499a1...` |
-| Public Testnet: setup | **Done**: fresh devtool wallets, identities and homes; 2-of-3 with the Ready round, over Tor and the public Post server, in 6 min 20 s |
-| Public Testnet: fund and spend | **Done**: funded by `1a0e3ddf...` (height 4,761,804), 2 of 3 signed, spent by `8990a0f1...` (height 4,761,814) |
+| Public Testnet: setup | **Done**: fresh devtool wallets, identities and homes; 2-of-3 with the Ready round, over Tor and the public Post server, in 5 min 48 s |
+| Public Testnet: fund and spend | **Done**: funded by `bdd24b4a...` (height 4,762,188), 2 of 3 signed, spent by `719af97f...` (height 4,762,194) |
 | Clippy with `-D warnings`, rustfmt, rustdoc, cargo-deny | Clean |
 | Human review of the cryptography | **Not done**; REVIEW-M2.md is an internal review |
 
@@ -104,8 +104,35 @@ have blocked a 2-of-3. It now ends a setup only. Covered by
 gRPC.
 
 ```sh
-scripts/testnet.sh homes/testnet-v3r <post>/deploy/testnet-servers.json
+scripts/testnet.sh homes/testnet-v3z <post>/deploy/testnet-servers.json
 ```
+
+**Wire version 3 after ZIP-NOTES.md, 2026-12-19.** ZIP 48 policy hash and network bytes,
+key-only fingerprint, signed card statement with an opaque transport address, session
+without the payload type or the devtool commit. Fresh devtool wallets, identities and
+homes; no `--no-tor`. Three processes set up a 2-of-3 wallet through the Mumbai Post
+server, each with its own Tor client, in 5 min 48 s, wallet and identity creation included.
+None caught, refused or rejected anything. All have the policy ID (ZIP 48's policy hash)
+`f0ee49fa98440e88503d094622bbbca3bcfe7b164a8cb2a5d0dbbb1815ddc279` and the address
+
+```
+tutest1lrulz4ggdtg6rjpx0p6r58vcakz0rdgadeewdcqvue7azcp05l7raj94r2tu0p0rc6aux9lcgcz96axdaqgu8wrh
+```
+
+| Step | Who | Result |
+|---|---|---|
+| Shield 0.0188 TAZ | The previous run's Alice devtool wallet, over Tor | `d6a96f14ed7cd825b9911787b2a82d41315a61c9c061197ccbeb76467622c6b1` |
+| Pay 0.019 TAZ to the address | The same wallet, over Tor (the first try failed: a Tor exit could not resolve the server) | `bdd24b4a35c7dbe13768bc302205d0be46e46f1292f2b38d509c621000488fdf`, height 4,762,188 |
+| `propose` | Bob | Proposal `c7ff5b89...`: 0.0188 TAZ to `tmCzcfua...`, fee 20,000 zatoshis |
+| `sign` | Alice | Signed copy to all |
+| `finalize` | Carol | Refused: "the proposal has 1 of 2 signatures" |
+| `sign` | Carol | Signed copy to all |
+| `finalize` | Bob | `719af97fe66ce081996e816707bbb401e25ddd7d22547e36bb0a208c711262d0`, height 4,762,194 |
+
+Both transactions are version 7 (9,247 and 15,895 bytes); the cipherscan API reports both
+as `confirmed` and `isCanonical: true`. From `propose` to `finalize` it took 4 min 47 s;
+`sign` ran with `--yes`, because a script drove it. The attacks were not repeated on
+Testnet. Regtest end to end passed in full the same day (`tests/e2e_regtest.py`).
 
 **Wire version 3 after REVIEW-M2.md, 2026-12-19.** No Cosign header in clear any more
 (M1), degenerate KEM keys refused (M2), KEM-key hash, epoch and expiry signed (L1). Fresh
