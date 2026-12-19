@@ -1,6 +1,6 @@
     ZIP: Unassigned
     Title: Authenticated Cosigner Channel for ZIP 48 Threshold Wallets
-    Owners: Jatin Sahijwani <EMAIL>
+    Owners: Jatin Sahijwani <jatinsahijwani2151@gmail.com>
     Status: Draft
     Category: Informational
     Created: 2026-12-19
