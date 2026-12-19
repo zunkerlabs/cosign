@@ -5,7 +5,7 @@
     Category: Informational
     Created: 2026-12-19
     License: MIT
-    Discussions-To: <{forum topic URL, to be added}>
+    Discussions-To: <https://forum.zcashcommunity.com/t/draft-zip-authenticated-cosigner-channel-for-zip-48-threshold-wallets/60317>
 
 
 # Terminology
